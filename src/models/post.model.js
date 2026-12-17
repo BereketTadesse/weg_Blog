@@ -1,5 +1,6 @@
-import { POST_CATEGORIES, POST_STATUSES, SLUG_MAX_LENGTH } from "../utils/validationRules.js";
+import { POST_CATEGORIES, POST_STATUSES, SLUG_MAX_LENGTH, TAG_MAX_LENGTH, MAX_TAGS_PER_POST } from "../utils/validationRules.js";
 import mongoose from "mongoose";
+import { SUMMARY_MAX_LENGTH } from "../utils/summary.js";
 import crypto from "node:crypto";
 
 const postSchema = new mongoose.Schema({
@@ -33,6 +34,20 @@ const postSchema = new mongoose.Schema({
         type: String,
         enum: POST_CATEGORIES,
         default: "Other"
+    },
+    // Optional short summary for previews (share links, RSS). When empty, one
+    // is made from the start of the content (src/utils/summary.js).
+    summary: {
+        type: String,
+        trim: true,
+        maxlength: [SUMMARY_MAX_LENGTH, `Summary cannot be more than ${SUMMARY_MAX_LENGTH} characters`],
+        default: "",
+    },
+    // Free-form topics, already normalised ("react", "web-dev"). See src/utils/tags.js.
+    tags: {
+        type: [{ type: String, maxlength: TAG_MAX_LENGTH }],
+        default: [],
+        validate: [(tags) => tags.length <= MAX_TAGS_PER_POST, `At most ${MAX_TAGS_PER_POST} tags per post`],
     },
     // We store User IDs in these arrays to track WHO liked/disliked
     likes: [
@@ -79,6 +94,7 @@ postSchema.index({
 });
 postSchema.index({ status: 1, _id: -1 });
 postSchema.index({ author: 1, status: 1, _id: -1 });
+postSchema.index({ tags: 1, status: 1, _id: -1 }); // topic pages: newest published posts with a tag
 
 /**
  * 1. SLUG GENERATION

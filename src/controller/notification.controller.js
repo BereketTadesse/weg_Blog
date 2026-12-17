@@ -1,7 +1,7 @@
 import { findPage } from "../utils/pagination.js";
 import { AppError } from "../middleware/errorHandler.js";
 import Notification from "../models/notification.model.js";
-import { countUnread, pushUnreadCount } from "../services/notification.service.js";
+import { countUnread, pushUnreadCount, NOTIFICATION_POPULATE } from "../services/notification.service.js";
 import { subscribe, MAX_TABS_PER_USER } from "../services/notification.stream.js";
 
 // Every query below starts with { recipient: req.user.id }: you can only ever
@@ -14,8 +14,8 @@ export const listNotifications = async (req, res, next) => {
     try {
         const filter = req.query.unread === "true" ? { ...mine(req), read: false } : mine(req);
         const { items, pagination } = await findPage(Notification, filter, req.query, {
-            // Turn the stored actor ID into the details the UI shows.
-            populate: ["actor", "username profileDetail.profilePic"],
+            // Turn stored IDs into what the UI shows: actor details, post slug + title.
+            populate: [NOTIFICATION_POPULATE],
         });
         return res.status(200).json({ success: true, notifications: items, ...pagination });
     } catch (error) {

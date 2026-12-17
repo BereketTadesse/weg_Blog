@@ -2,9 +2,15 @@ import { findPage } from "../utils/pagination.js";
 import { AppError } from "../middleware/errorHandler.js";
 import Post from "../models/post.model.js";
 import Comment from "../models/comment.model.js";
+import User from "../models/user.model.js";
+import SavedPost from "../models/savedPost.model.js";
 import mongoose from "mongoose";
 import { getUploadedFileUrl } from "../config/cloudinary.js";
 import { notify, removeNotification, removePostNotifications, NOTIFICATION_TYPE } from "../services/notification.service.js";
+import { recordActivity, removeActivity, removePostActivity, bestEffort } from "../services/activity.service.js";
+import { getTrending } from "../services/trending.service.js";
+import { ACTIVITY_TYPE } from "../utils/validationRules.js";
+import { normalizeTag, parseTag } from "../utils/tags.js";
 
 // Post lists: plain objects plus each post's author name and picture.
 const LIST_OPTIONS = { populate: ["author", "username profileDetail.profilePic"], lean: true };
@@ -20,24 +26,27 @@ const withCommentCounts = async (posts) => {
         { $group: { _id: "$post", count: { $sum: 1 } } },
     ]);
     const byPost = new Map(counts.map(({ _id, count }) => [_id.toString(), count]));
-    return posts.map((post) => ({ ...post, commentsCount: byPost.get(post._id.toString()) ?? 0 }));
+    // Posts from before tags existed have no `tags` field: always send a list.
+    return posts.map((post) => ({ ...post, tags: post.tags ?? [], commentsCount: byPost.get(post._id.toString()) ?? 0 }));
 };
 
 
 const createPost = async (req, res, next) => {
 try {
-    const { title, content, category, status } = req.body;
+    const { title, content, category, status, tags, summary } = req.body; // tags: already normalised by validateCreatePost
     const authorId = req.user.id; // JWT stores the user id as `id`
 
     if (!title || !content || !category|| !status) {
         return next(new AppError(400, "All fields are required"));
     }
-    const featuredImageURL = getUploadedFileUrl(req.file);
+    const featuredImageURL = getUploadedFileUrl(req.file, { optimize: true });
     const post = new Post({
         title,
         content,
         category,
         status,
+        tags: tags ?? [],
+        summary: summary ?? "",
         author: authorId,
         featuredImage: featuredImageURL || undefined
     });
@@ -53,7 +62,7 @@ try {
 const updatePost= async (req, res, next) =>{
     try {
         const { postId } = req.params;
-        const { title, content, category,status} = req.body || {};
+        const { title, content, category, status, tags, summary } = req.body || {};
         const authorId = req.user.id; // JWT stores the user id as `id`
 
         const post = await Post.findById(postId);
@@ -63,7 +72,7 @@ const updatePost= async (req, res, next) =>{
         if (post.author.toString() !== authorId) {
             return next(new AppError(403, "You are not authorized to update this post"));
         }
-        if (!title && !content && !category && !status && !req.file) {
+        if (!title && !content && !category && !status && tags === undefined && summary === undefined && !req.file) {
             return next(new AppError(400, "Provide at least one field to update"));
         }
         
@@ -73,7 +82,9 @@ const updatePost= async (req, res, next) =>{
         if (content) post.content = content;
         if (category) post.category = category;
         if (status) post.status = status;
-        const featuredImageURL = getUploadedFileUrl(req.file);
+        if (tags !== undefined) post.tags = tags; // sending tags replaces the whole list; [] removes all
+        if (summary !== undefined) post.summary = summary; // "" goes back to the automatic summary
+        const featuredImageURL = getUploadedFileUrl(req.file, { optimize: true });
         if (featuredImageURL) {
             post.featuredImage = featuredImageURL;
         }
@@ -100,17 +111,38 @@ const deletePost = async (req, res, next) => {
         await post.deleteOne();
         // Also delete all comments associated with this post
         await Comment.deleteMany({ post: postId });
-        // And every notification about it: likes, comments and replies.
-        await removePostNotifications(postId);
+        // And every notification and activity row about it.
+        await Promise.all([
+            removePostNotifications(postId),
+            bestEffort(removePostActivity(postId), "remove post activity"),
+            bestEffort(SavedPost.deleteMany({ post: postId }), "remove saved entries"),
+        ]);
         res.status(200).json({ message: "Post and associated comments deleted successfully" });
     } catch (error) {
         return next(error);
     }
 };
 
+// POST /api/posts/uploadImage  -  a picture for inside a post body. The editor
+// inserts ![alt](url); width/height let the page reserve space for it.
+const uploadPostImage = async (req, res, next) => {
+    try {
+        if (!req.file) return next(new AppError(400, 'Choose an image to upload in the "image" field'));
+        return res.status(201).json({
+            success: true,
+            url: getUploadedFileUrl(req.file, { optimize: true }),
+            width: req.file.width ?? null,
+            height: req.file.height ?? null,
+        });
+    } catch (error) { return next(error); }
+};
+
+// GET /api/posts/getAllBlogs?tag=react  -  all published posts, or only those with a tag (topic page).
 const getAllPosts = async (req, res, next) => {
     try {
-        const { items, pagination } = await findPage(Post, { status: "published" }, req.query, LIST_OPTIONS);
+        const filter = { status: "published" };
+        if (req.query.tag !== undefined) filter.tags = parseTag(req.query.tag);
+        const { items, pagination } = await findPage(Post, filter, req.query, LIST_OPTIONS);
         return res.status(200).json({ success: true, data: await withCommentCounts(items), ...pagination });
     } catch (error) { return next(error); }
 };
@@ -134,10 +166,84 @@ const getPostsByAuthor = async (req, res, next) => {
     } catch (error) { return next(error); }
 };
 
+// GET /api/posts/following  -  published posts from the people AND topics you
+// follow, newest first. One query, so a post matching both appears once.
+const getFollowingFeed = async (req, res, next) => {
+    try {
+        const me = await User.findById(req.user.id).select("following followedTags").lean();
+        if (!me) return next(new AppError(404, "User not found"));
+        const { items, pagination } = await findPage(Post, {
+            status: "published",
+            $or: [{ author: { $in: me.following ?? [] } }, { tags: { $in: me.followedTags ?? [] } }],
+        }, req.query, LIST_OPTIONS);
+        return res.status(200).json({ success: true, data: await withCommentCounts(items), ...pagination });
+    } catch (error) { return next(error); }
+};
+
+// POST /api/posts/save/:postId  -  bookmark a published post. Saving twice is fine (one entry).
+const savePost = async (req, res, next) => {
+    try {
+        const { postId } = req.params;
+        if (!(await Post.exists({ _id: postId, status: "published" }))) {
+            return next(new AppError(404, "Post not found"));
+        }
+        const entry = { user: req.user.id, post: postId };
+        await SavedPost.updateOne(entry, { $setOnInsert: entry }, { upsert: true }).catch((error) => {
+            if (error?.code !== 11000) throw error; // a concurrent save already created it
+        });
+        return res.status(200).json({ success: true, saved: true });
+    } catch (error) { return next(error); }
+};
+
+// DELETE /api/posts/save/:postId  -  remove the bookmark. Removing twice is fine.
+const unsavePost = async (req, res, next) => {
+    try {
+        await SavedPost.deleteOne({ user: req.user.id, post: req.params.postId });
+        return res.status(200).json({ success: true, saved: false });
+    } catch (error) { return next(error); }
+};
+
+// GET /api/posts/saved  -  your saved posts, most recently saved first.
+// Posts that became drafts are hidden (a page can then hold fewer than `limit`).
+const getSavedPosts = async (req, res, next) => {
+    try {
+        const { items, pagination } = await findPage(SavedPost, { user: req.user.id }, req.query, {
+            populate: [{
+                path: "post", match: { status: "published" },
+                populate: { path: "author", select: "username profileDetail.profilePic" },
+            }],
+            lean: true,
+        });
+        const visible = items.filter((entry) => entry.post);
+        const posts = await withCommentCounts(visible.map((entry) => entry.post));
+        return res.status(200).json({
+            success: true,
+            data: visible.map((entry, i) => ({ savedAt: entry.createdAt, post: posts[i] })),
+            ...pagination,
+        });
+    } catch (error) { return next(error); }
+};
+
+// GET /api/posts/saved/ids  -  IDs of your saved posts, to fill bookmark icons on any list.
+const MAX_SAVED_IDS = 1000;
+const getSavedPostIds = async (req, res, next) => {
+    try {
+        const saved = await SavedPost.find({ user: req.user.id }).sort({ _id: -1 }).limit(MAX_SAVED_IDS).select("post").lean();
+        return res.status(200).json({ success: true, ids: saved.map((entry) => String(entry.post)) });
+    } catch (error) { return next(error); }
+};
+
 const getPostBySlug = async (req, res, next) => {
     try {
         const slug = req.params.slug.normalize("NFKC").toLowerCase();
-        const post = await Post.findOne({ slug, status: "published" }).populate("author", "username profileDetail.profilePic");
+        // Opening a post counts one view (every page load). One atomic update
+        // reads and counts at once; timestamps: false so a view does not
+        // change the post's updatedAt.
+        const post = await Post.findOneAndUpdate(
+            { slug, status: "published" },
+            { $inc: { views: 1 } },
+            { returnDocument: "after", timestamps: false }
+        ).populate("author", "username profileDetail.profilePic");
         if (!post) {
             return next(new AppError(404, "Post not found"));
         }
@@ -173,10 +279,13 @@ const toggleReaction = (field, opposite, labels) => async (req, res, next) => {
 
         // The like request only names the post, so the recipient is its author.
         const likeEvent = { recipient: post.author, actor: userId, type: NOTIFICATION_TYPE.LIKE, post: post._id };
-        if (field === "likes" && !removed) {
-            await notify(likeEvent);                 // liked
-        } else if (field === "likes" || !removed) {
-            await removeNotification(likeEvent);     // unliked, or switched to dislike
+        const likeActivity = { post: post._id, user: userId, type: ACTIVITY_TYPE.LIKE };
+        // Notification and activity log do not depend on each other, so both
+        // database writes travel at the same time: one wait instead of two.
+        if (field === "likes" && !removed) {                       // liked
+            await Promise.all([notify(likeEvent), bestEffort(recordActivity(likeActivity), "record like")]);
+        } else if (field === "likes" || !removed) {                // unliked, or switched to dislike
+            await Promise.all([removeNotification(likeEvent), bestEffort(removeActivity(likeActivity), "remove like")]);
         }
 
         res.status(200).json({
@@ -192,16 +301,38 @@ const toggleReaction = (field, opposite, labels) => async (req, res, next) => {
 const toggleLike = toggleReaction("likes", "dislikes", { added: "Post liked", removed: "Like removed" });
 const toggleDislike = toggleReaction("dislikes", "likes", { added: "Post disliked", removed: "Dislike removed" });
 
+// Each person's share of a post counts once. The activity row is the proof:
+// only a NEW row increases shareCount, so calling this 1,000 times adds 1.
+// Sharing your OWN post is allowed but never counted, so authors cannot
+// raise their own post (or themselves) in trending.
 const incrementShare = async (req, res, next) => {
     try {
         const { postId } = req.params;
-        const post = await Post.findByIdAndUpdate(
-            postId, 
-            { $inc: { shareCount: 1 } }, // Increases count by 1
-            { returnDocument: "after" }
-        );
-        if (!post) return next(new AppError(404, "Post not found"));
-        res.status(200).json({ success: true, shares: post.shareCount });
+        const existing = await Post.findById(postId).select("author shareCount");
+        if (!existing) return next(new AppError(404, "Post not found"));
+        if (String(existing.author) === String(req.user.id)) {
+            return res.status(200).json({ success: true, shares: existing.shareCount, counted: false });
+        }
+
+        // Not best-effort here: the row decides whether the share counts.
+        const counted = await recordActivity({ post: postId, user: req.user.id, type: ACTIVITY_TYPE.SHARE });
+        const post = counted
+            ? await Post.findByIdAndUpdate(postId, { $inc: { shareCount: 1 } }, { returnDocument: "after" })
+            : await Post.findById(postId).select("shareCount");
+        if (!post) return next(new AppError(404, "Post not found")); // deleted in the meantime
+        res.status(200).json({ success: true, shares: post.shareCount, counted });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// GET /api/posts/trending?period=day|week|month|all&limit=10  (public)
+const getTrendingPosts = async (req, res, next) => {
+    try {
+        const period = req.query.period ?? "week";
+        const limit = req.query.limit === undefined ? 10 : Number(req.query.limit);
+        const { since, posts } = await getTrending({ period, limit });
+        res.status(200).json({ success: true, period, since, count: posts.length, data: posts });
     } catch (error) {
         return next(error);
     }
@@ -224,7 +355,8 @@ const searchPosts = async (req, res, next) => {
       $or: [
         { title: { $regex: searchRegex } },
         { content: { $regex: searchRegex } },
-        { category: { $regex: searchRegex } }
+        { category: { $regex: searchRegex } },
+        ...(normalizeTag(q) ? [{ tags: normalizeTag(q) }] : []), // exact tag: "React" finds #react
       ]
     }, req.query, LIST_OPTIONS);
 
@@ -264,7 +396,8 @@ const checkNewPosts = async (req, res, next) => {
         return next(error);
     }
 };
-export { createPost, updatePost, deletePost, getAllPosts, getPostsByAuthor, toggleLike, incrementShare ,
+export { createPost, updatePost, uploadPostImage, deletePost, getAllPosts, getPostsByAuthor, toggleLike, incrementShare, getTrendingPosts,
+    getFollowingFeed, savePost, unsavePost, getSavedPosts, getSavedPostIds,
     getPostBySlug,
     searchPosts,
     getdraftPosts,

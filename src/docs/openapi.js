@@ -9,7 +9,10 @@ const postFields = {
     content: { type: "string", example: "Welcome to my blog." },
     category: { type: "string", enum: ["Technology", "Lifestyle", "Business", "Coding", "Other"] },
     status: { type: "string", enum: ["draft", "published"] },
+    summary: { type: "string", maxLength: 200, description: "Optional short summary for link previews and RSS. Empty: made from the start of the content." },
+    tags: { type: "string", example: '["react","web-dev"]', description: 'Optional. A JSON array string or "react, web-dev". Normalised: lowercase, a-z 0-9 and -, spaces/underscores become -. At most 5 tags of 1-30 characters. On update, sending tags replaces the list ([] removes all); leaving it out keeps them.' },
 };
+const tagParam = { type: "string", minLength: 1, maxLength: 30 };
 const paths = {};
 
 function body(properties, required = [], multipart = false) {
@@ -66,7 +69,7 @@ function endpoint(tag, method, path, summary, options = {}) {
 endpoint("Users", "post", "/api/users/register", "Register an account", {
     created: true,
     description: "Creates a user in a MongoDB transaction and commits only after Brevo accepts the verification email. A send failure aborts registration; retry registration. Role is assigned by the server. Verify your email before logging in.",
-    body: body({ username: string, email, password }, ["username", "email", "password"]),
+    body: body({ username: { type: "string", pattern: "^[A-Za-z0-9_]{3,30}$", description: "3-30 letters, numbers or _. Unique ignoring upper/lower case (409 if taken).", example: "abebe_k" }, email, password }, ["username", "email", "password"]),
 });
 endpoint("Users", "post", "/api/users/login", "Log in and set the authentication cookie", {
     description: "Use a verified account. The browser stores the HttpOnly token cookie and sends it on subsequent requests. No bearer token or manual Authorize entry is needed. The cookie is Secure; use HTTPS outside localhost.",
@@ -94,6 +97,24 @@ endpoint("Users", "post", "/api/users/resetPassword/{token}", "Reset your passwo
     description: "Use the reset token from the email. Tokens expire after one hour and can be used only once. A successful reset invalidates all existing sessions and clears the browser cookie. Log in again with the new password.",
     body: body({ password }, ["password"]),
 });
+endpoint("Users", "put", "/api/users/changePassword", "Change your password (Settings)", {
+    auth: true,
+    description: "Needs the current password (wrong one: 400, not 401). The new password must differ from the current one. Other devices are logged out and their notification streams closed; this browser receives a fresh login cookie, so it stays logged in.",
+    body: body({ currentPassword: { type: "string", format: "password", minLength: 1 }, newPassword: password }, ["currentPassword", "newPassword"]),
+});
+endpoint("Users", "post", "/api/users/changeEmail", "Start changing your email (Settings)", {
+    auth: true,
+    description: "Needs your password. Emails a confirmation link (valid 1 hour) to the NEW address and a notice to the current one. Nothing changes until the link is opened: log in with the current email until then. GET /api/users/me shows pendingEmail meanwhile. A new request replaces the previous link. 409: the address belongs to another account. 503: the email could not be sent and nothing was changed.",
+    body: body({ newEmail: email, password: { type: "string", format: "password", minLength: 1 } }, ["newEmail", "password"]),
+});
+endpoint("Users", "get", "/api/users/confirmEmail/{token}", "Confirm a new email address", {
+    description: "Use the token from the confirmation email. Works once, within one hour. Also cancels any open password reset link, because that one went to the old address. 409: someone else registered the address in the meantime.",
+});
+endpoint("Users", "delete", "/api/users/me", "Delete your account and all its data", {
+    auth: true,
+    description: "Needs your password. In one transaction deletes your account, your posts (with their comments), your comments and replies (with the replies under them), your likes, shares, follows, saved posts and notifications. Counts on other people's content (replyCount, shareCount, followers) are corrected. Clears the login cookie. Images on Cloudinary are not deleted. Cannot be undone.",
+    body: body({ password: { type: "string", format: "password", minLength: 1 } }, ["password"]),
+});
 paths["/api/users/register"].post.responses["503"] = {
     description: "Verification email failed; registration was aborted. Retry registration.",
     content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
@@ -106,13 +127,30 @@ endpoint("Users", "put", "/api/users/updateProfile", "Update your profile", {
 for (const action of ["follow", "unfollow"]) {
     endpoint("Users", "post", `/api/users/${action}/{targetUserId}`, `${action} a user`, { auth: true });
 }
+endpoint("Users", "get", "/api/users/trending", "Trending writers", {
+    parameters: [
+        query("period", { type: "string", enum: ["day", "week", "month", "all"], default: "week" }, false,
+            "Count likes/shares received and posts published in the last day/week (7 days)/month (30 days), or all time"),
+        query("limit", { type: "integer", minimum: 1, maximum: 50, default: 10 }),
+    ],
+    description: "Public; login is optional. Score = likes x 1 + shares x 3 + posts x 2 (at most 5 posts counted). Self-likes/shares, drafts and deleted posts never count. If fewer writers are trending than `limit`, the rest is filled with suggested users (most followers, then most complete profile, then newest; verified only; never yourself or people you follow). Each item: source (\"trending\" or \"suggested\"), user (username, profileDetail.fullName/bio/profilePic/location, followersCount), topPost {title, slug} or null, trending {posts, likes, shares, score} or null for suggested users, isFollowing (null when not logged in) and isSelf. The response also has trendingCount and suggestedCount.",
+});
 endpoint("Users", "get", "/api/users/followers", "List your followers", { auth: true });
 endpoint("Users", "get", "/api/users/following", "List users you follow", { auth: true });
 endpoint("Users", "get", "/api/users/profile/{id}", "View a user profile", { auth: true });
+endpoint("Users", "get", "/api/users/by-username/{username}", "View a user profile by username (/@username links)", {
+    description: "Login optional, so shared profile links work for everyone. Same response as /api/users/profile/{id}; isFollowing is false when not logged in. Upper/lower case does not matter. Usernames that break the rule (3-30 letters, numbers, _) return 404.",
+});
 
 endpoint("Posts", "post", "/api/posts/createBlog", "Create a post", {
     auth: true, created: true,
+    description: "featuredImage may be JPG, PNG, WebP or GIF (max 5 MB). It is never cropped; wider than 1600px is scaled down.",
     body: body({ ...postFields, featuredImage: file }, ["title", "content", "category", "status"], true),
+});
+endpoint("Posts", "post", "/api/posts/uploadImage", "Upload a picture for inside a post", {
+    auth: true, created: true,
+    description: "For the Markdown editor's ![alt](url). One JPG, PNG, WebP or GIF up to 5 MB in the `image` field. Response: {success, url, width, height}. Never cropped; wider than 1600px is scaled down. 413: too large, 415: not a supported image.",
+    body: body({ image: file }, ["image"], true),
 });
 endpoint("Posts", "put", "/api/posts/updateBlog/{postId}", "Update your post", {
     auth: true, description: "Only the author can update a post. Supply at least one field.",
@@ -120,8 +158,33 @@ endpoint("Posts", "put", "/api/posts/updateBlog/{postId}", "Update your post", {
 });
 endpoint("Posts", "delete", "/api/posts/deleteBlog/{postId}", "Delete your post and its comments", { auth: true });
 endpoint("Posts", "get", "/api/posts/getAllBlogs", "List published posts", {
-    parameters: [query("limit", { type: "integer", minimum: 1, default: 10 }),
+    description: "With ?tag=react, only posts with that tag (a topic page). The tag is normalised like post tags; no matches gives data: [].",
+    parameters: [query("tag", tagParam, false, "Only posts with this tag"),
+        query("limit", { type: "integer", minimum: 1, default: 10 }),
         query("after", string, false, "Use nextcursor from the previous response")],
+});
+endpoint("Posts", "get", "/api/posts/trending", "Trending published posts", {
+    parameters: [
+        query("period", { type: "string", enum: ["day", "week", "month", "all"], default: "week" }, false,
+            "Count likes and shares that happened in the last day/week (7 days)/month (30 days), or all-time totals"),
+        query("limit", { type: "integer", minimum: 1, maximum: 50, default: 10 }),
+    ],
+    description: "Score = likes x 1 + shares x 3. Each item is a post (as in getAllBlogs) plus trending: {likes, shares, score} for the period. Not paginated: returns the top `limit` posts.",
+});
+endpoint("Posts", "get", "/api/posts/following", "Posts from people and topics you follow", {
+    auth: true, description: "Published posts by the users you follow OR with a tag you follow, newest first, each post once. Empty when you follow nothing.",
+});
+endpoint("Posts", "get", "/api/posts/saved", "Your saved posts", {
+    auth: true, description: "Items: {savedAt, post}, most recently saved first. Posts that became drafts are hidden, so a page can hold fewer than limit items.",
+});
+endpoint("Posts", "get", "/api/posts/saved/ids", "IDs of your saved posts", {
+    auth: true, description: "{ids: [postId, ...]} (most recent 1000), to show which bookmark icons are filled.",
+});
+endpoint("Posts", "post", "/api/posts/save/{postId}", "Save a post for later", {
+    auth: true, description: "Published posts only. Saving twice is harmless. Response: {saved: true}.",
+});
+endpoint("Posts", "delete", "/api/posts/save/{postId}", "Remove a saved post", {
+    auth: true, description: "Removing twice is harmless. Response: {saved: false}.",
 });
 endpoint("Posts", "get", "/api/posts/getdraftBlogs", "List your drafts", { auth: true });
 endpoint("Posts", "get", "/api/posts/getdraftBlogs/{authorId}", "List your drafts by author ID", {
@@ -130,12 +193,14 @@ endpoint("Posts", "get", "/api/posts/getdraftBlogs/{authorId}", "List your draft
 endpoint("Posts", "get", "/api/posts/user/{authorId}", "List an author's published posts");
 endpoint("Posts", "post", "/api/posts/toggleLike/{postId}", "Toggle your like", { auth: true });
 endpoint("Posts", "post", "/api/posts/toggleDislike/{postId}", "Toggle your dislike", { auth: true });
-endpoint("Posts", "post", "/api/posts/incrementShare/{postId}", "Increment the share count", { auth: true });
+endpoint("Posts", "post", "/api/posts/incrementShare/{postId}", "Record your share of a post", {
+    auth: true, description: "Counts once per user per post, and never for your own post. Response: {shares, counted}; counted is false when you had already shared it or it is your post.",
+});
 endpoint("Posts", "get", "/api/posts/getPostBySlug/{slug}", "Read a published post", {
-    description: "Drafts return 404, including when the author is signed in. Use the draft-list endpoint to read your drafts.",
+    description: "Drafts return 404, including when the author is signed in. Use the draft-list endpoint to read your drafts. Every successful request counts one view (views + 1).",
 });
 endpoint("Posts", "get", "/api/posts/search", "Search published posts", {
-    parameters: [query("q", string, true, "Search title, content, and category (plain text, case-insensitive, at most 100 characters)")],
+    parameters: [query("q", string, true, "Search title, content, and category (plain text, case-insensitive, at most 100 characters), plus an exact tag match")],
 });
 endpoint("Posts", "get", "/api/posts/checkNewPosts", "Check for newer published posts", {
     auth: true, parameters: [query("latestid", string, true, "MongoDB ID of the latest post you have")],
@@ -170,13 +235,32 @@ endpoint("Notifications", "patch", "/api/notifications/{notificationId}/read", "
     auth: true, description: "Returns 404 for notifications that are not yours. Repeating it is harmless.",
 });
 
+endpoint("Tags", "get", "/api/tags/popular", "Most used tags", {
+    description: "Tags of published posts, most posts first. period counts posts created in the window (default all). q keeps tags starting with it (autocomplete). Response: {success, period, data: [{tag, postCount}]}.",
+    parameters: [query("period", { type: "string", enum: ["day", "week", "month", "all"], default: "all" }),
+        query("limit", { type: "integer", minimum: 1, maximum: 50, default: 20 }),
+        query("q", { type: "string", maxLength: 30 }, false, "Tag prefix, e.g. re")],
+});
+endpoint("Tags", "get", "/api/tags/following", "Topics you follow", {
+    auth: true, description: "Response: {success, data: [\"react\", \"ai\"]}. Also in GET /api/users/me as followedTags.",
+});
+endpoint("Tags", "get", "/api/tags/{tag}", "Topic page header", {
+    description: "Login optional. Response: {success, data: {tag, postCount, followerCount, isFollowing}}. Unused tags give 200 with postCount 0. isFollowing is false when not logged in.",
+});
+endpoint("Tags", "post", "/api/tags/{tag}/follow", "Follow a topic", {
+    auth: true, description: "Safe to repeat. Response: {success, tag, isFollowing: true, followerCount}. Posts with followed tags appear in GET /api/posts/following. At most 100 topics (then 400).",
+});
+endpoint("Tags", "delete", "/api/tags/{tag}/follow", "Unfollow a topic", {
+    auth: true, description: "Safe to repeat. Response: {success, tag, isFollowing: false, followerCount}.",
+});
+
 // Keep pagination and error contracts consistent across all list operations.
 const paginatedPaths = [
     "/api/posts/getAllBlogs", "/api/posts/getdraftBlogs", "/api/posts/getdraftBlogs/{authorId}",
     "/api/posts/user/{authorId}", "/api/posts/search",
     "/api/comments/getCommentsByPost/{postId}", "/api/comments/getRepliesByComment/{commentId}",
-    "/api/users/followers", "/api/users/following", "/api/users/profile/{id}",
-    "/api/notifications",
+    "/api/users/followers", "/api/users/following", "/api/users/profile/{id}", "/api/users/by-username/{username}",
+    "/api/notifications", "/api/posts/following", "/api/posts/saved",
 ];
 for (const path of paginatedPaths) {
     const operation = paths[path].get;
@@ -203,7 +287,8 @@ errorResponse("/api/users/login", "post", "403", "Account email is not verified"
 for (const [path, method] of [
     ["/api/users/register", "post"], ["/api/users/follow/{targetUserId}", "post"],
     ["/api/users/unfollow/{targetUserId}", "post"], ["/api/posts/createBlog", "post"],
-    ["/api/posts/updateBlog/{postId}", "put"],
+    ["/api/posts/updateBlog/{postId}", "put"], ["/api/users/changePassword", "put"],
+    ["/api/users/changeEmail", "post"], ["/api/users/confirmEmail/{token}", "get"],
 ]) errorResponse(path, method, "409", "Duplicate unique value or conflicting resource state");
 
 export default {
@@ -214,7 +299,7 @@ export default {
         description: "Test the API using Try it out. Register and verify your email, then execute POST /api/users/login. The browser sends the resulting cookie automatically for protected endpoints. Requests operate on real data. Uploads accept one JPG, JPEG, or PNG image up to 5 MB.",
     },
     servers: [{ url: "/", description: "This API server" }],
-    tags: [{ name: "Users" }, { name: "Posts" }, { name: "Comments" }, { name: "Notifications" }],
+    tags: [{ name: "Users" }, { name: "Posts" }, { name: "Comments" }, { name: "Notifications" }, { name: "Tags" }],
     components: {
         schemas: {
             Error: {

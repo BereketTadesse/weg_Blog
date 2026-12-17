@@ -1,4 +1,4 @@
-import { EMAIL_PATTERN, EMAIL_MAX_LENGTH } from "../utils/validationRules.js";
+import { EMAIL_PATTERN, EMAIL_MAX_LENGTH, CASE_INSENSITIVE } from "../utils/validationRules.js";
 
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
@@ -41,6 +41,8 @@ const userSchema= new mongoose.Schema({
             ref: "User"
         }
     ],
+    // Topics this user follows (normalised tags, see src/utils/tags.js).
+    followedTags: { type: [String], default: [], index: true },
     role:{
         type: String,
         enum: ["user", "admin"],
@@ -68,6 +70,10 @@ const userSchema= new mongoose.Schema({
     resetPasswordToken: String,
     resetPasswordExpires: Date,
     sessionVersion: { type: Number, default: 0 },
+    // Change email: the new address waits here until its confirmation link is clicked.
+    pendingEmail: { type: String, trim: true, lowercase: true, maxlength: EMAIL_MAX_LENGTH },
+    emailChangeToken: String,
+    emailChangeExpires: Date,
 
 
 },
@@ -78,6 +84,9 @@ const userSchema= new mongoose.Schema({
     toObject: { virtuals: true }
 
 });
+// Case-insensitive lookups by username: profile links (/@Abebe = /@abebe) and
+// the "already taken" check at registration.
+userSchema.index({ username: 1 }, { name: "username_case_insensitive", collation: CASE_INSENSITIVE });
 userSchema.virtual("followersCount").get(function(){
     return Array.isArray(this.followers) ? this.followers.length : 0;
 });

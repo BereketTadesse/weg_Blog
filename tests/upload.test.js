@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import express from "express";
 import multer from "multer";
-import { createImageUpload } from "../src/middleware/upload.js";
+import { createImageUpload, POST_IMAGE_OPTIONS } from "../src/middleware/upload.js";
 import { errorHandler } from "../src/middleware/errorHandler.js";
 import { IMAGE_MAX_BYTES } from "../src/utils/validationRules.js";
 
-async function startApp(t, storage = multer.memoryStorage()) {
+async function startApp(t, storage = multer.memoryStorage(), options) {
     const app = express();
-    const upload = createImageUpload(storage);
+    const upload = createImageUpload(storage, options);
     app.put("/upload", upload.single("featuredImage"), (req, res) => res.json({ success: true, size: req.file?.size }));
     app.use(errorHandler);
     const server = await new Promise((resolve, reject) => {
@@ -70,4 +70,16 @@ test("storage-provider content rejections become 415 without leaking provider de
     const res = await send(image(10));
     assert.equal(res.status, 415);
     assert.deepEqual(await res.json(), { success: false, message: "Unsupported or unreadable image. Upload a valid JPG or PNG" });
+});
+
+test("post images also accept WebP and GIF; profile pictures do not", async (t) => {
+    const posts = await startApp(t, multer.memoryStorage(), POST_IMAGE_OPTIONS);
+    const profiles = await startApp(t);
+    for (const [type, name] of [["image/webp", "a.webp"], ["image/gif", "b.GIF"], ["image/png", "c.png"]]) {
+        assert.equal((await posts(image(10, type, name))).status, 200, name);
+    }
+    assert.equal((await profiles(image(10, "image/webp", "a.webp"))).status, 415);
+    const svg = await posts(image(10, "image/svg+xml", "x.svg"));
+    assert.equal(svg.status, 415);
+    assert.deepEqual(await svg.json(), { success: false, message: "Unsupported file type. Upload a JPG, PNG, WebP or GIF image" });
 });

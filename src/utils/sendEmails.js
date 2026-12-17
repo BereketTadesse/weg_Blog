@@ -12,7 +12,15 @@ const getClient = () => {
   return client;
 };
 
+// EMAIL_DRY_RUN=true (used by the integration tests): nothing is sent; each
+// email is kept in `sentEmails` instead, so tests can read the links in it.
+export const sentEmails = [];
+
 const sendEmail = async ({ email, subject, html, text }) => {
+  if (process.env.EMAIL_DRY_RUN === "true") {
+    sentEmails.push({ email, subject, html, text });
+    return { dryRun: true };
+  }
   try {
     if (!email) throw new Error("Missing recipient email");
     if (!subject) throw new Error("Missing subject");

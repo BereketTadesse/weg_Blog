@@ -1,6 +1,6 @@
 import { v2 as cloudinary } from 'cloudinary';
 import { CloudinaryStorage } from 'multer-storage-cloudinary';
-import { createImageUpload } from '../middleware/upload.js';
+import { createImageUpload, POST_IMAGE_OPTIONS } from '../middleware/upload.js';
 
 // 1. Configure Cloudinary with your .env keys
 cloudinary.config({
@@ -22,7 +22,32 @@ const storage = new CloudinaryStorage({
 // 3. Create the 'upload' middleware (size/type limits live in middleware/upload.js)
 const upload = createImageUpload(storage);
 
-const getUploadedFileUrl = (file) => {
+// Post pictures (featured image and images inside the post body): never
+// cropped. Large images are only shrunk to 1600px wide, and Cloudinary picks
+// the best quality/format for each browser when they are delivered.
+// The storage also keeps the final width and height, so the frontend can
+// reserve space and the page does not jump while images load.
+class PostImageStorage extends CloudinaryStorage {
+    async upload(options, file) {
+        const result = await super.upload(options, file);
+        file.width = result?.width;   // multer copies these onto req.file
+        file.height = result?.height;
+        return result;
+    }
+}
+const postImageStorage = new PostImageStorage({
+    cloudinary,
+    params: {
+        folder: 'weg_blog_posts',
+        allowed_formats: ['jpg', 'jpeg', 'png', 'webp', 'gif'],
+        transformation: [{ width: 1600, crop: 'limit' }],
+    },
+});
+const postImageUpload = createImageUpload(postImageStorage, POST_IMAGE_OPTIONS);
+
+// `optimize`: deliver in the best format and quality for each browser
+// (WebP/AVIF where supported). Used for post pictures.
+const getUploadedFileUrl = (file, { optimize = false } = {}) => {
     if (!file) return undefined;
 
     // Build a stable public delivery URL from the Cloudinary public_id.
@@ -32,7 +57,8 @@ const getUploadedFileUrl = (file) => {
             secure: true,
             sign_url: false,
             resource_type: 'image',
-            type: 'upload'
+            type: 'upload',
+            ...(optimize ? { fetch_format: 'auto', quality: 'auto' } : {}),
         });
     }
 
@@ -46,5 +72,5 @@ const getUploadedFileUrl = (file) => {
     return rawUrl;
 };
 
-export { cloudinary, getUploadedFileUrl };
+export { cloudinary, getUploadedFileUrl, postImageUpload };
 export default upload;

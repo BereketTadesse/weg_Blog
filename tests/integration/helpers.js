@@ -6,7 +6,7 @@ import mongoose from "mongoose";
 
 // Fake credentials: these tests never call Brevo or Cloudinary.
 Object.assign(process.env, {
-    JWT_SECRET: "integration-test-secret",
+    JWT_SECRET: "integration-test-secret", EMAIL_DRY_RUN: "true",
     BREVO_API_KEY: "test", BREVO_SENDER_EMAIL: "test@example.com",
     CLOUDINARY_CLOUD_NAME: "test", CLOUDINARY_API_KEY: "test", CLOUDINARY_API_SECRET: "test",
 });
@@ -15,6 +15,7 @@ export const { default: User } = await import("../../src/models/user.model.js");
 export const { default: Post } = await import("../../src/models/post.model.js");
 export const { default: Comment } = await import("../../src/models/comment.model.js");
 export const { default: Notification } = await import("../../src/models/notification.model.js");
+export const { sentEmails } = await import("../../src/utils/sendEmails.js");
 
 const ctx = { base: "" };
 let userCounter = 0;
@@ -53,7 +54,7 @@ export async function api(method, path, { user, body } = {}) {
         headers: { ...(user ? { Cookie: user.cookie } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
         body: body ? JSON.stringify(body) : undefined,
     });
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, headers: res.headers, body: await res.json() };
 }
 
 export const newPost = (user, title, status = "published") =>

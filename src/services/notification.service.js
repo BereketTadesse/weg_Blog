@@ -13,6 +13,14 @@ const trace = (step, message) => {
 const key = ({ recipient, actor, type, post = null, comment = null }) =>
     ({ recipient, actor, type, post, comment });
 
+// What the frontend needs to SHOW a notification: who did it, and where it
+// links to (posts are opened by slug). Used by the list endpoint and the live
+// stream, so both send exactly the same shape.
+export const NOTIFICATION_POPULATE = [
+    { path: "actor", select: "username profileDetail.profilePic" },
+    { path: "post", select: "slug title" },
+];
+
 export const countUnread = (recipient) => Notification.countDocuments({ recipient, read: false });
 
 /** Push the latest bell number to the recipient's open tabs (e.g. after an undo or "mark read"). */
@@ -69,7 +77,7 @@ async function deliver(notification) {
         return;
     }
     // Same shape as GET /api/notifications, so the frontend can reuse its code.
-    await notification.populate("actor", "username profileDetail.profilePic");
+    await notification.populate(NOTIFICATION_POPULATE);
     const tabs = publish(recipient, "notification", { notification, unreadCount: await countUnread(recipient) });
     trace("3/3 deliver ", `pushed live to ${tabs} open tab(s)`);
 }

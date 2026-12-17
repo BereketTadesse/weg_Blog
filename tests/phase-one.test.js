@@ -9,8 +9,9 @@ import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import User from "../src/models/user.model.js";
 import Post from "../src/models/post.model.js";
+import SavedPost from "../src/models/savedPost.model.js";
 import { AppError, errorHandler } from "../src/middleware/errorHandler.js";
-import { NOTIFICATION_TYPE } from "../src/utils/validationRules.js";
+import { NOTIFICATION_TYPE, ACTIVITY_TYPE } from "../src/utils/validationRules.js";
 
 // Isolate external email/image services while exercising the real controllers.
 async function loadController(path, dependencies) {
@@ -45,9 +46,15 @@ const commentModelStub = { aggregate: async () => [] };
 const posts = await loadController("../src/controller/post.controller.js", {
     "../models/post.model.js": { default: Post },
     "../models/comment.model.js": { default: commentModelStub },
+    "../models/user.model.js": { default: User },
+    "../models/savedPost.model.js": { default: SavedPost },
     mongoose: { default: mongoose },
     "../config/cloudinary.js": { getUploadedFileUrl: () => undefined },
     "../services/notification.service.js": { notify: async () => null, removeNotification: async () => {}, removePostNotifications: async () => {}, NOTIFICATION_TYPE },
+    "../services/activity.service.js": { recordActivity: async () => true, removeActivity: async () => {}, removePostActivity: async () => {}, bestEffort: (p) => p },
+    "../utils/validationRules.js": { ACTIVITY_TYPE },
+    "../utils/tags.js": await import("../src/utils/tags.js"),
+    "../services/trending.service.js": { getTrending: async () => ({ since: null, posts: [] }) },
 });
 const emailService = { send: async () => {} };
 const users = await loadController("../src/controller/user.controller.js", {
@@ -58,7 +65,9 @@ const users = await loadController("../src/controller/user.controller.js", {
     bcrypt: { default: bcrypt },
     "../utils/sendEmails.js": { default: (...args) => emailService.send(...args) },
     "../config/cloudinary.js": { getUploadedFileUrl: () => undefined },
-    "../services/notification.service.js": { notify: async () => null, removeNotification: async () => {}, disconnectUser: () => 0, NOTIFICATION_TYPE },
+    "../services/notification.service.js": { notify: async () => null, removeNotification: async () => {}, disconnectUser: () => 0, pushUnreadCount: async () => {}, NOTIFICATION_TYPE },
+    "../services/account.service.js": { deleteAccount: async () => ({ recipients: [] }) },
+    "../utils/validationRules.js": await import("../src/utils/validationRules.js"),
 });
 
 function response() {
@@ -95,14 +104,14 @@ for (const authorId of [undefined, ownerId, ownerId.toUpperCase()]) {
         const res = response();
         await posts.getdraftPosts({ user: { id: ownerId }, params: { authorId } }, res);
         assert.equal(res.statusCode, 200);
-        assert.deepEqual(res.body.posts, [{ ...drafts[0], commentsCount: 2 }]);
+        assert.deepEqual(res.body.posts, [{ ...drafts[0], tags: [], commentsCount: 2 }]); // old posts get tags: []
     });
 }
 
 for (const signedIn of [false, true]) {
     test(`public slug lookup hides drafts (signed in: ${signedIn})`, async (t) => {
         const draft = { slug: "private-draft", status: "draft", content: "Private" };
-        t.mock.method(Post, "findOne", (query) => ({
+        t.mock.method(Post, "findOneAndUpdate", (query) => ({
             populate: async () => query.slug === draft.slug &&
                 (!query.status || query.status === draft.status) ? draft : null,
         }));
@@ -117,7 +126,7 @@ for (const signedIn of [false, true]) {
 
 test("public slug lookup still returns published posts", async (t) => {
     const published = { slug: "public-post", status: "published" };
-    t.mock.method(Post, "findOne", (query) => ({
+    t.mock.method(Post, "findOneAndUpdate", (query) => ({
         populate: async () => query.slug === published.slug && query.status === published.status
             ? published : null,
     }));
@@ -433,7 +442,7 @@ test("database failures in authentication return server errors rather than unaut
 test("user and post controllers hide unexpected database error details", async (t) => {
     t.mock.method(console, "error", () => {});
     t.mock.method(User, "findById", () => ({ select: async () => { throw new Error("Database secret"); } }));
-    t.mock.method(Post, "findOne", () => ({ populate: async () => { throw new Error("Database secret"); } }));
+    t.mock.method(Post, "findOneAndUpdate", () => ({ populate: async () => { throw new Error("Database secret"); } }));
     const userResponse = response();
     await users.getuser({ user: { id: ownerId } }, userResponse);
     const postResponse = response();
@@ -460,9 +469,9 @@ for (const [label, user, passwordMatches, expected] of [
 }
 
 test("missing post on share increment returns 404", async (t) => {
-    t.mock.method(Post, "findByIdAndUpdate", async () => null);
+    t.mock.method(Post, "findById", () => ({ select: async () => null }));
     const res = response();
-    await posts.incrementShare({ params: { postId: ownerId } }, res);
+    await posts.incrementShare({ params: { postId: ownerId }, user: { id: ownerId } }, res);
     assert.equal(res.statusCode, 404);
 });
 

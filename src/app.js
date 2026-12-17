@@ -7,6 +7,8 @@ import postRoutes from "./routes/post.route.js";
 import commentRoutes from "./routes/comment.route.js";
 import docsRoutes from "./routes/docs.route.js";
 import notificationRoutes from "./routes/notification.route.js";
+import tagRoutes from "./routes/tag.route.js";
+import seoRoutes from "./routes/seo.route.js";
 import { notFound, errorHandler } from "./middleware/errorHandler.js";
 
 // The Express app without a database connection or open port, so tests can use it.
@@ -28,6 +30,8 @@ app.use("/api/users", userRoutes);
 app.use("/api/posts", postRoutes);
 app.use("/api/comments", commentRoutes);
 app.use("/api/notifications", notificationRoutes);
+app.use("/api/tags", tagRoutes);
+app.use("/", seoRoutes); // share previews, sitemap, RSS
 app.use(notFound);
 app.use(errorHandler);
 

@@ -67,7 +67,8 @@ test("step 2: liking a post notifies its author once; unlike or dislike removes 
     let list = await notificationsOf(sara);
     assert.equal(list.length, 1);
     assert.equal(list[0].type, NOTIFICATION_TYPE.LIKE);
-    assert.equal(list[0].post, postId);
+    assert.equal(list[0].post._id, postId);
+    assert.equal(list[0].post.slug, "saras-post"); // the frontend links with the slug
     assert.equal(list[0].actor.username, abebe.username);
 
     await api("POST", `/posts/toggleLike/${postId}`, { user: abebe });    // unlike
@@ -88,7 +89,7 @@ test("step 2: every comment notifies the post author; deleting it removes only i
     }
     let list = await notificationsOf(sara);
     assert.equal(list.length, 3);
-    assert.ok(list.every((n) => n.type === NOTIFICATION_TYPE.COMMENT && n.post === postId));
+    assert.ok(list.every((n) => n.type === NOTIFICATION_TYPE.COMMENT && n.post._id === postId));
 
     await api("PUT", `/comments/editComment/${ids[0]}`, { user: abebe, body: { content: "edited" } });
     assert.equal((await notificationsOf(sara)).length, 3); // editing changes nothing
@@ -108,7 +109,7 @@ test("step 2: a reply notifies only the comment's author", async () => {
     const [n] = await notificationsOf(sara);
     assert.equal(n.type, NOTIFICATION_TYPE.REPLY);
     assert.equal(n.comment, reply.body.comment._id);
-    assert.equal(n.post, postId);
+    assert.equal(n.post._id, postId);
     assert.equal((await notificationsOf(postAuthor)).length, before); // post author not notified of replies
 });
 
@@ -200,6 +201,21 @@ test("step 4: the stream sends the bell count on connect, then pushes new notifi
     assert.equal(live.notification.type, NOTIFICATION_TYPE.FOLLOW);
     assert.equal(live.notification.actor.username, abebe.username); // same shape as the list endpoint
     assert.equal(live.unreadCount, 2);
+});
+
+test("contract: list items and live events have the same shape, with the post slug for links", async (t) => {
+    const [sara, abebe] = [await createUser(), await createUser()];
+    const postId = (await newPost(sara, "ሰላም ዓለም")).body.post._id;
+    const stream = await openStream(sara);
+    t.after(stream.close);
+    await stream.next("unread-count");
+
+    await api("POST", `/posts/toggleLike/${postId}`, { user: abebe });
+    const live = (await stream.next("notification")).notification;
+    const [listed] = await notificationsOf(sara);
+    assert.deepEqual(Object.keys(live).sort(), Object.keys(listed).sort());
+    assert.deepEqual(live.post, { _id: postId, slug: "ሰላም-ዓለም", title: "ሰላም ዓለም", id: postId });
+    console.log("SAMPLE_NOTIFICATION " + JSON.stringify(listed));
 });
 
 test("step 4: undo and mark-as-read push the new count to every open tab", async (t) => {

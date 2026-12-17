@@ -7,7 +7,7 @@ test("OpenAPI covers every application route with matching authentication", asyn
     const documented = new Set(Object.entries(openapi.paths).flatMap(([path, methods]) =>
         Object.keys(methods).map((method) => `${method} ${path}`)));
     const implemented = new Set();
-    for (const resource of ["user", "post", "comment", "notification"]) {
+    for (const resource of ["user", "post", "comment", "notification", "tag"]) {
         const source = await readFile(new URL(`../src/routes/${resource}.route.js`, import.meta.url), "utf8");
         const routes = source.matchAll(/router\.route\("([^"]+)"\)\.(get|post|put|patch|delete)\(([^;]+)\);/g);
         for (const [, route, method, middleware] of routes) {
@@ -23,7 +23,7 @@ test("OpenAPI covers every application route with matching authentication", asyn
             }
         }
     }
-    assert.equal(implemented.size, 41);
+    assert.equal(implemented.size, 59);
     assert.deepEqual(documented, implemented);
 });
 

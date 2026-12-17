@@ -7,7 +7,9 @@
     "test": "node --experimental-vm-modules --test tests/*.test.js",
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.js"
+    "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.js",
+    "backfill:activity": "node scripts/backfillPostActivity.js",
+    "check:usernames": "node scripts/checkUsernames.js"
   },
   "author": "",
   "license": "ISC",

@@ -1,6 +1,8 @@
 import { AppError } from "./errorHandler.js";
 import { pageOptions } from "../utils/pagination.js";
-import { EMAIL_PATTERN, EMAIL_MAX_LENGTH, POST_CATEGORIES, POST_STATUSES, SEARCH_MAX_LENGTH, SLUG_MAX_LENGTH } from "../utils/validationRules.js";
+import { parseTag, parseTags } from "../utils/tags.js";
+import { SUMMARY_MAX_LENGTH } from "../utils/summary.js";
+import { USERNAME_PATTERN, USERNAME_RULE_MESSAGE, EMAIL_PATTERN, EMAIL_MAX_LENGTH, POST_CATEGORIES, POST_STATUSES, SEARCH_MAX_LENGTH, SLUG_MAX_LENGTH, TRENDING_PERIODS } from "../utils/validationRules.js";
 
 const invalid = (message) => { throw new AppError(400, message); };
 const objectIdPattern = /^[a-fA-F0-9]{24}$/;
@@ -32,19 +34,20 @@ function text(value, field, { max, allowEmpty = false } = {}) {
     return trimmed;
 }
 
-function email(data) {
-    const normalized = text(data.email, "email", { max: EMAIL_MAX_LENGTH }).toLowerCase();
+function email(data, field = "email") {
+    const normalized = text(data[field], field, { max: EMAIL_MAX_LENGTH }).toLowerCase();
     if (!EMAIL_PATTERN.test(normalized)) invalid("A valid email address is required");
-    data.email = normalized;
+    data[field] = normalized;
 }
 
-function password(data, newPassword = false) {
+function password(data, newPassword = false, field = "password") {
     // Passwords are never trimmed or normalized.
-    if (typeof data.password !== "string" || data.password.length === 0) {
-        invalid("password must be a non-empty string");
+    const value = data[field];
+    if (typeof value !== "string" || value.length === 0) {
+        invalid(`${field} must be a non-empty string`);
     }
-    if (newPassword && data.password.length < 8) invalid("Password must be at least 8 characters");
-    if (newPassword && Buffer.byteLength(data.password, "utf8") > 72) {
+    if (newPassword && value.length < 8) invalid("Password must be at least 8 characters");
+    if (newPassword && Buffer.byteLength(value, "utf8") > 72) {
         invalid("Password must not exceed 72 UTF-8 bytes");
     }
 }
@@ -52,6 +55,7 @@ function password(data, newPassword = false) {
 export const validateRegistration = validate((req) => {
     const data = body(req);
     data.username = text(data.username, "username");
+    if (!USERNAME_PATTERN.test(data.username)) invalid(USERNAME_RULE_MESSAGE);
     email(data);
     password(data, true);
     // Client-supplied role is still ignored; registration always assigns user.
@@ -65,6 +69,19 @@ export const validateLogin = validate((req) => {
 
 export const validateEmail = validate((req) => email(body(req)));
 export const validateResetPassword = validate((req) => password(body(req), true));
+
+// Settings page: every change needs the current password as proof.
+export const validateChangePassword = validate((req) => {
+    const data = body(req);
+    password(data, false, "currentPassword");
+    password(data, true, "newPassword");
+});
+export const validateChangeEmail = validate((req) => {
+    const data = body(req);
+    email(data, "newEmail");
+    password(data);
+});
+export const validateDeleteAccount = validate((req) => password(body(req)));
 
 // Express router.param callbacks run before route middleware, including uploads.
 export const validateObjectId = (req, res, next, value, name) => {
@@ -81,6 +98,22 @@ export const validateToken = (req, res, next, value) => {
     return next();
 };
 
+export const validateTag = (req, res, next, value) => {
+    try {
+        parseTag(value);
+        return next();
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// /api/users/by-username/:username. Old accounts may still have names that
+// break the rule; scripts/checkUsernames.js fixes those.
+export const validateUsername = (req, res, next, value) => {
+    if (typeof value !== "string" || !USERNAME_PATTERN.test(value)) return next(new AppError(404, "User not found"));
+    return next();
+};
+
 export const validateSlug = (req, res, next, value) => {
     if (typeof value !== "string" || !value.trim() || value.length > SLUG_MAX_LENGTH) {
         return next(new AppError(400, `slug must be a non-empty string of at most ${SLUG_MAX_LENGTH} characters`));
@@ -92,9 +125,13 @@ function post(req, partial) {
     // Multer supplies an empty body for file-only multipart updates.
     const data = body(req);
     const fields = ["title", "content", "category", "status"];
-    if (partial && !fields.some((field) => data[field] !== undefined) && !req.file) {
+    if (partial && !fields.some((field) => data[field] !== undefined) &&
+        data.tags === undefined && data.summary === undefined && !req.file) {
         invalid("Provide at least one field to update");
     }
+    // Optional on create and update. Normalised here, so controllers get a clean list.
+    if (data.tags !== undefined) data.tags = parseTags(data.tags);
+    if (data.summary !== undefined) data.summary = text(data.summary, "summary", { allowEmpty: true, max: SUMMARY_MAX_LENGTH });
     for (const field of fields) {
         if (partial && data[field] === undefined) continue;
         const value = text(data[field], field, field === "title" ? { max: 100 } : {});
@@ -138,9 +175,30 @@ export const validateProfile = validate((req) => {
 
 export const validatePostList = validate((req) => {
     pageOptions(req.query);
+    if (req.query.tag !== undefined) {
+        if (typeof req.query.tag !== "string") invalid("tag must be a single value");
+        parseTag(req.query.tag);
+    }
 });
 
 export const validatePagination = validatePostList;
+
+export const validateTrending = validate((req) => {
+    const { period, limit } = req.query;
+    if (period !== undefined && !Object.hasOwn(TRENDING_PERIODS, period)) {
+        invalid(`period must be one of: ${Object.keys(TRENDING_PERIODS).join(", ")}`);
+    }
+    pageOptions({ limit }); // same limit rules as every list: 1-50
+});
+
+export const validatePopularTags = validate((req) => {
+    const { period, limit, q } = req.query;
+    if (period !== undefined && !Object.hasOwn(TRENDING_PERIODS, period)) {
+        invalid(`period must be one of: ${Object.keys(TRENDING_PERIODS).join(", ")}`);
+    }
+    pageOptions({ limit });
+    if (q !== undefined) text(q, "q", { max: 30 });
+});
 
 export const validateNotificationList = validate((req) => {
     pageOptions(req.query);

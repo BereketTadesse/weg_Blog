@@ -3,21 +3,7 @@ import { AppError } from "../middleware/errorHandler.js";
 import commentModel from "../models/comment.model.js";
 import Post from "../models/post.model.js";
 import { notify, removeCommentNotifications, NOTIFICATION_TYPE } from "../services/notification.service.js";
-
-const deleteCommentThread = async (commentId, session) => {
-    const idsToDelete = [commentId];
-    let cursor = 0;
-
-    while (cursor < idsToDelete.length) {
-        const currentId = idsToDelete[cursor];
-        const childComments = await commentModel.find({ parentComment: currentId }).select("_id").session(session);
-        idsToDelete.push(...childComments.map((child) => child._id));
-        cursor += 1;
-    }
-
-    await commentModel.deleteMany({ _id: { $in: idsToDelete } }, { session });
-    return idsToDelete; // the comment and every reply under it
-};
+import { deleteCommentThread } from "../services/comment.service.js";
 
 // Runs `work` in a MongoDB transaction so a comment change and its parent's
 // replyCount update are saved together or not at all.

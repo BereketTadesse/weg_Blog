@@ -131,7 +131,51 @@ for every push to `main` and every pull request.
   and dislikes use single atomic updates, so concurrent requests keep counts and
   relationships correct.
 
+## Trending posts
+
+Frontend developers: see [docs/frontend-trending.md](docs/frontend-trending.md).
+
+`GET /api/posts/trending?period=week&limit=10` (public) returns the top published
+posts by **score = likes x 1 + shares x 3**. `period` is `day` (24 h), `week`
+(7 days, default), `month` (30 days) or `all`; `limit` is 1-50. Each item is a
+post, as in `getAllBlogs`, plus `trending: { likes, shares, score }` for the period.
+
+For `day`/`week`/`month`, only likes and shares that **happened** in the window
+count, so an older post that goes viral today trends today. This uses the
+activity log (`postactivities` collection): one row per like or share, with
+its time. The post's `likes` list and `shareCount` remain the totals, and
+`period=all` uses them. Rows are removed on unlike, on switching to dislike, and
+when the post is deleted, and expire after 90 days. Weights and periods are in
+`src/utils/validationRules.js`.
+
+**Trending writers:** `GET /api/users/trending?period=week&limit=10` (public;
+login optional) ranks users by likes x 1 + shares x 3 received in the period, plus
+posts x 2 published in it (at most 5 posts count, so posting alone can't beat
+real engagement). Each item has the public profile (username, full name, bio,
+picture, location, follower count), the writer's top post, their stats, and,
+for logged-in viewers, `isFollowing` and `isSelf`. If fewer writers are trending than `limit`,
+the rest is filled with suggested users (`source: "suggested"`): most followers,
+then most complete profile, then newest; verified accounts only, and never the
+viewer or people they already follow. Frontend guide:
+[docs/frontend-trending-users.md](docs/frontend-trending-users.md).
+
+Self-likes and self-shares never count for trending posts or writers, and
+drafts and deleted posts never count. Shares count **once per user per post**,
+and never for the post's own author: `POST /api/posts/incrementShare/:postId`
+returns `{ shares, counted }`, and `counted` is `false` when you had already
+shared the post.
+
+**Existing likes** from before the log was added have no time. Run
+`npm run backfill:activity` (dry run: reports only), then
+`npm run backfill:activity -- --apply` to create their rows, dated at each
+post's creation date. Only posts from the last 90 days are included; rerunning is
+safe. Shares from before the change cannot be backfilled, because only their
+total was stored; they still count in `period=all`.
+
 ## Notifications
+
+Frontend developers: see [docs/frontend-notifications.md](docs/frontend-notifications.md)
+for the full integration guide (data shapes, SSE events, React structure).
 
 Users are notified when someone **follows** them, **likes** their post,
 **comments** on their post, or **replies** to their comment. Notifications are
@@ -181,6 +225,86 @@ each `[notify]` and `[stream]` step.
 With several instances, add a shared channel (e.g. Redis pub/sub) so every
 instance hears every event. Hosting must allow long-lived HTTP connections
 (serverless functions usually do not).
+
+## Following feed, saved posts, views and settings
+
+Frontend developers: see [docs/frontend-feeds-saved-settings.md](docs/frontend-feeds-saved-settings.md).
+
+- **Following feed:** `GET /api/posts/following?limit&after` (login) lists published
+  posts by people you follow, newest first, in the same shape as `getAllBlogs`.
+- **Saved posts:** `POST` / `DELETE /api/posts/save/:postId` save or unsave a
+  published post (both are safe to repeat). `GET /api/posts/saved` lists
+  `{ savedAt, post }`, most recently saved first, and hides posts that became
+  drafts. `GET /api/posts/saved/ids` returns the IDs (up to 1000) for bookmark icons.
+  Deleting a post removes its saved entries.
+- **Views:** every `GET /api/posts/getPostBySlug/:slug` adds 1 to `views` with
+  one atomic update. It does not change `updatedAt`, and drafts are not counted.
+- **Change password:** `PUT /api/users/changePassword` `{ currentPassword, newPassword }`.
+  A wrong current password returns 400. Other devices are logged out; this one gets a new cookie.
+- **Change email:** `POST /api/users/changeEmail` `{ newEmail, password }` sends
+  a confirmation link (valid 1 hour) to the new address and a notice to the old one.
+  The email changes only when the frontend calls `GET /api/users/confirmEmail/:token`.
+  Until then, `GET /api/users/me` shows `pendingEmail`.
+- **Delete account:** `DELETE /api/users/me` `{ password }` deletes the user and
+  everything they made, in one transaction: posts (with their comments), comments
+  and replies (with the replies under them), likes, follows, saved posts,
+  notifications and activity rows. `replyCount`, `shareCount` and follower lists
+  on other people's content are corrected. Not deleted: images on Cloudinary.
+  Limitation: a share is undone only if its activity row still exists, so shares
+  older than 90 days, or made before the activity log, stay in that post's `shareCount`.
+
+For tests, `EMAIL_DRY_RUN=true` makes `sendEmail` record emails in memory
+(`sentEmails`) instead of sending them. Never set it in production.
+
+## Tags, topic pages and post images
+
+Frontend developers: see [docs/frontend-tags-and-images.md](docs/frontend-tags-and-images.md).
+
+- **Tags:** posts have an optional `tags` list (at most 5, each 1-30 characters).
+  `createBlog` and `updateBlog` accept an array, a JSON array string or
+  `"react, web-dev"`. The backend normalises tags (`src/utils/tags.js`):
+  `"React JS"` becomes `react-js` and `"#Node.js"` becomes `nodejs`. Only
+  `a-z`, `0-9` and `-` are kept. Every post response includes `tags`; old posts get `[]`.
+- **Topic pages:** `GET /api/posts/getAllBlogs?tag=react` filters by tag, and
+  `GET /api/posts/search` also matches an exact tag. `GET /api/tags/:tag` returns
+  `{ tag, postCount, followerCount, isFollowing }`.
+  `GET /api/tags/popular?period&limit&q` lists the most used tags.
+- **Follow a topic:** `POST` / `DELETE /api/tags/:tag/follow` (safe to repeat,
+  at most 100 per user) and `GET /api/tags/following`. `followedTags` is also
+  in `GET /api/users/me`. The following feed includes posts with followed tags.
+- **Post images:** `POST /api/posts/uploadImage` (field `image`) returns
+  `{ url, width, height }` for pictures inside a post. Post images (this upload
+  and `featuredImage`) go to the Cloudinary folder `weg_blog_posts`. They may be
+  JPG, PNG, WebP or GIF, are never cropped (only shrunk to 1600px wide), and
+  are delivered with `f_auto,q_auto`. Profile pictures keep their 500x500 square crop.
+
+## Share previews, sitemap, RSS and /@username
+
+Frontend developers: see [docs/frontend-share-seo.md](docs/frontend-share-seo.md).
+
+Link-preview robots (Telegram, WhatsApp, X, ...) and feed readers do not run
+JavaScript, so the backend serves ready-made pages for them, at the root (not under `/api`):
+
+| Path | What |
+|---|---|
+| `GET /share/post/:slug` | HTML with the post's title, summary, cover (1200x630) and link (`og:` and `twitter:` tags). Does not count a view. |
+| `GET /share/profile/:username` | The same for a profile |
+| `GET /sitemap.xml` | Published posts, their writers' profiles and their topics |
+| `GET /rss.xml`, `/rss/tag/:tag`, `/rss/user/:username` | The 20 newest posts (site, topic, writer) |
+
+The frontend's `vercel.json` forwards these from its own domain. Links point to
+the frontend routes set in `src/config/site.js` (`/post/:slug`, `/@username`,
+`/tag/:tag`). Set `SITE_URL` in `.env` if the domain changes.
+
+Posts accept an optional `summary` (at most 200 characters). Without one, a
+summary is made from the start of the content, with the Markdown removed.
+
+**Usernames** must now be 3-30 letters, numbers or `_`, and are unique ignoring
+case (409 at registration). `GET /api/users/by-username/:username` (login
+optional) returns the same profile as `/api/users/profile/:id`. Older accounts
+may have names that break the rule: run `npm run check:usernames` (dry run,
+lists them), then `npm run check:usernames -- --apply` to rename them
+(`abebe kebede` becomes `abebe_kebede`; on a case clash the oldest account keeps the name).
 
 ## Status codes and pagination
 

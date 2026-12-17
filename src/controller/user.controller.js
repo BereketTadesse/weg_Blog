@@ -7,7 +7,9 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import sendEmail from "../utils/sendEmails.js";
 import { getUploadedFileUrl } from "../config/cloudinary.js";
-import { notify, removeNotification, disconnectUser, NOTIFICATION_TYPE } from "../services/notification.service.js";
+import { notify, removeNotification, disconnectUser, pushUnreadCount, NOTIFICATION_TYPE } from "../services/notification.service.js";
+import { deleteAccount as deleteAccountData } from "../services/account.service.js";
+import { CASE_INSENSITIVE } from "../utils/validationRules.js";
 
 const authCookieOptions = { httpOnly: true, secure: true, sameSite: "none", path: "/" };
 
@@ -57,6 +59,10 @@ const createUser = async (req, res, next) => {
     const userExists = await User.findOne({ email });
     if (userExists) {
       return next(new AppError(409, "User with this email already exists"));
+    }
+    // Usernames are profile links (/@abebe), so "Abebe" counts as taken when "abebe" exists.
+    if (await User.findOne({ username }, "_id", { collation: CASE_INSENSITIVE })) {
+      return next(new AppError(409, "This username is already taken"));
     }
 
     const verificationToken = crypto.randomBytes(32).toString("hex");
@@ -365,12 +371,180 @@ const logoutuser = async (req, res, next) => {
   return res.status(200).json({ message: "User logged out successfully" });
 };
 
+// ---------- Settings: change password, change email, delete account ----------
+
+const LOGIN_COOKIE_MAX_AGE = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Same look as the verification and reset emails.
+const simpleEmail = ({ to, subject, heading, lines, button }) => ({
+  email: to,
+  subject,
+  html: `
+    <div style="margin:0;padding:24px;background:#F4F6F8;font-family:Arial,sans-serif;color:#0F172A;">
+      <div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #DDE3EA;border-radius:14px;padding:28px;">
+        <p style="margin:0 0 14px;font-size:24px;line-height:1.2;font-weight:700;color:#0F172A;">Weg Blog</p>
+        <h1 style="margin:0 0 8px;font-size:26px;line-height:1.25;color:#0F172A;">${escapeHtml(heading)}</h1>
+        ${lines.map((line) => `<p style="margin:0 0 12px;font-size:15px;line-height:1.7;color:#0F172A;">${escapeHtml(line)}</p>`).join("")}
+        ${button ? `
+        <div style="margin:24px 0;">
+          <a href="${button.url}" style="display:inline-block;background:#0F8A5F;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:700;">${escapeHtml(button.text)}</a>
+        </div>
+        <p style="margin:0 0 8px;font-size:13px;color:#475569;word-break:break-all;">
+          If the button does not work, use this link: <a href="${button.url}" style="color:#0F8A5F;">${button.url}</a>
+        </p>` : ""}
+      </div>
+    </div>`,
+  text: [heading, "", ...lines, ...(button ? ["", button.url] : [])].join("\n"),
+});
+
+// Loads the logged-in user and checks their current password. Wrong password
+// is 400, not 401: the user IS logged in, they just typed the wrong password.
+const userWithPassword = async (req, password) => {
+  const user = await User.findById(req.user.id);
+  if (!user) throw new AppError(404, "User not found");
+  if (!(await user.comparePassword(password))) throw new AppError(400, "Current password is incorrect");
+  return user;
+};
+
+const changePassword = async (req, res, next) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+    const user = await userWithPassword(req, currentPassword);
+    if (await user.comparePassword(newPassword)) {
+      return next(new AppError(400, "New password must be different from the current password"));
+    }
+    // Hash explicitly: query updates do not run the save hook. Matching on the
+    // old hash means two changes at the same moment cannot both succeed.
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const updated = await User.findOneAndUpdate(
+      { _id: user._id, password: user.password },
+      { $set: { password: passwordHash }, $unset: { resetPasswordToken: 1, resetPasswordExpires: 1 }, $inc: { sessionVersion: 1 } },
+      { returnDocument: "after" }
+    );
+    if (!updated) return next(new AppError(409, "Your password was just changed. Please try again."));
+
+    // Every other device is logged out (sessionVersion changed) and its live
+    // notification stream is closed. THIS device gets a fresh login cookie.
+    disconnectUser(updated._id);
+    res.cookie("token", updated.generateToken(), { ...authCookieOptions, maxAge: LOGIN_COOKIE_MAX_AGE });
+    return res.status(200).json({ success: true, message: "Password changed. Other devices have been logged out." });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const changeEmail = async (req, res, next) => {
+  try {
+    const { newEmail, password } = req.body;
+    const user = await userWithPassword(req, password);
+    if (newEmail === user.email) return next(new AppError(400, "This is already your email address"));
+    if (await User.exists({ email: newEmail })) return next(new AppError(409, "This email is already used by another account"));
+
+    // A new request replaces any earlier pending change (and its link).
+    const token = crypto.randomBytes(32).toString("hex");
+    await User.updateOne({ _id: user._id }, {
+      $set: { pendingEmail: newEmail, emailChangeToken: token, emailChangeExpires: new Date(Date.now() + HOUR) },
+    });
+
+    const confirmUrl = `https://weg-blog-nine.vercel.app/confirm-email/${token}`;
+    try {
+      await sendEmail(simpleEmail({
+        to: newEmail,
+        subject: "Confirm your new Weg Blog email",
+        heading: "Confirm your new email",
+        lines: [
+          `Hi ${user.username}, you asked to use this address for your Weg Blog account.`,
+          "Your email changes only after you click the button. This link expires in 1 hour.",
+        ],
+        button: { text: "Confirm Email", url: confirmUrl },
+      }));
+    } catch (error) {
+      // Nobody can click a link that was never sent: drop the pending change.
+      await User.updateOne({ _id: user._id, emailChangeToken: token },
+        { $unset: { pendingEmail: 1, emailChangeToken: 1, emailChangeExpires: 1 } });
+      return next(new AppError(503, "Confirmation email could not be sent. Your email was not changed. Please try again."));
+    }
+
+    // Heads-up to the current address. Best effort: the change already started.
+    try {
+      await sendEmail(simpleEmail({
+        to: user.email,
+        subject: "Your Weg Blog email is being changed",
+        heading: "Email change requested",
+        lines: [
+          `Hi ${user.username}, someone asked to change your account email to ${newEmail}.`,
+          "Nothing changes until the link sent to the new address is clicked.",
+          "If this was not you, change your password now.",
+        ],
+      }));
+    } catch {
+      console.error("Email-change notice to the old address failed");
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `We sent a confirmation link to ${newEmail}. Your email changes after you click it.`,
+      pendingEmail: newEmail,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const confirmEmail = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const user = await User.findOne({ emailChangeToken: token, emailChangeExpires: { $gt: new Date() } })
+      .select("pendingEmail");
+    if (!user?.pendingEmail) return next(new AppError(400, "Invalid or expired confirmation link"));
+
+    const clearPending = { pendingEmail: 1, emailChangeToken: 1, emailChangeExpires: 1 };
+    try {
+      // Matching on the token means each link works once. Reset links went to
+      // the OLD address, so they are cancelled too.
+      const updated = await User.findOneAndUpdate(
+        { _id: user._id, emailChangeToken: token },
+        { $set: { email: user.pendingEmail }, $unset: { ...clearPending, resetPasswordToken: 1, resetPasswordExpires: 1 } },
+        { returnDocument: "after", runValidators: true }
+      );
+      if (!updated) return next(new AppError(400, "Invalid or expired confirmation link"));
+      return res.status(200).json({ success: true, message: "Email changed successfully", email: updated.email });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      // Someone registered this address after the request was made.
+      await User.updateOne({ _id: user._id, emailChangeToken: token }, { $unset: clearPending });
+      return next(new AppError(409, "This email is already used by another account"));
+    }
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const deleteAccount = async (req, res, next) => {
+  try {
+    const user = await userWithPassword(req, req.body.password);
+    const { recipients } = await deleteAccountData(user._id);
+
+    // After the commit: close their live streams, update other users' bells, log out.
+    disconnectUser(user._id);
+    await Promise.allSettled(recipients.map((recipient) => pushUnreadCount(recipient)));
+    res.clearCookie("token", authCookieOptions);
+    return res.status(200).json({ success: true, message: "Your account and all its data were deleted." });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 const getuser = async (req, res, next) => {
   try {
     // Never send the password hash, one-time tokens or the session version to the browser.
     const user = await User.findById(req.user.id).select(
       "-password -verificationToken -verificationTokenExpires -verificationEmailRequestedAt " +
-      "-resetPasswordToken -resetPasswordExpires -sessionVersion"
+      "-resetPasswordToken -resetPasswordExpires -sessionVersion -emailChangeToken -emailChangeExpires"
     );
     if (!user) {
       return next(new AppError(404, "User not found"));
@@ -380,27 +554,46 @@ const getuser = async (req, res, next) => {
         return next(error);
     }
 };
+const PROFILE_FIELDS = "username profileDetail followers following createdAt";
+
+// The profile page, the same for both ways of finding a user. `viewerId` is
+// undefined for visitors who are not logged in (then isFollowing is false).
+const profileResponse = async (targetUser, viewerId, query) => {
+  const stats = {
+    followersCount: targetUser.followers.length,
+    followingCount: targetUser.following.length,
+    postsCount: await Post.countDocuments({ author: targetUser._id, status: "published" }),
+  };
+  const isFollowing = Boolean(viewerId) && targetUser.followers.some((follower) => follower.toString() === viewerId);
+  const select = "username profileDetail.fullName profileDetail.profilePic";
+  const followers = await findPage(User, { _id: { $in: targetUser.followers } }, query, { select });
+  const following = await findPage(User, { _id: { $in: targetUser.following } }, query, { select });
+  return {
+    user: { _id: targetUser._id, username: targetUser.username, profileDetail: targetUser.profileDetail,
+      followers: followers.items, following: following.items, createdAt: targetUser.createdAt },
+    stats, isFollowing,
+    followersPagination: followers.pagination,
+    followingPagination: following.pagination,
+  };
+};
+
+// GET /api/users/profile/:id  (login required)
 const getUserProfile = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const targetUser = await User.findById(id).select("username profileDetail followers following createdAt");
+    const targetUser = await User.findById(req.params.id).select(PROFILE_FIELDS);
     if (!targetUser) return next(new AppError(404, "User not found"));
-    const stats = {
-      followersCount: targetUser.followers.length,
-      followingCount: targetUser.following.length,
-      postsCount: await Post.countDocuments({ author: id, status: "published" }),
-    };
-    const isFollowing = targetUser.followers.some((follower) => follower.toString() === req.user.id);
-    const select = "username profileDetail.fullName profileDetail.profilePic";
-    const followers = await findPage(User, { _id: { $in: targetUser.followers } }, req.query, { select });
-    const following = await findPage(User, { _id: { $in: targetUser.following } }, req.query, { select });
-    return res.json({
-      user: { _id: targetUser._id, username: targetUser.username, profileDetail: targetUser.profileDetail,
-        followers: followers.items, following: following.items, createdAt: targetUser.createdAt },
-      stats, isFollowing,
-      followersPagination: followers.pagination,
-      followingPagination: following.pagination,
-    });
+    return res.json(await profileResponse(targetUser, req.user.id, req.query));
+  } catch (error) { return next(error); }
+};
+
+// GET /api/users/by-username/:username  (login optional)  -  for /@username links,
+// which people share, so visitors who are not logged in can open them too.
+// Upper/lower case does not matter: /@Abebe finds "abebe".
+const getUserProfileByUsername = async (req, res, next) => {
+  try {
+    const targetUser = await User.findOne({ username: req.params.username }, PROFILE_FIELDS, { collation: CASE_INSENSITIVE });
+    if (!targetUser) return next(new AppError(404, "User not found"));
+    return res.json(await profileResponse(targetUser, req.user?.id, req.query));
   } catch (error) { return next(error); }
 };
 
@@ -485,5 +678,10 @@ export {
   unfollowUser,
   getFollowers,
   getFollowing,
-  getUserProfile
+  getUserProfile,
+  getUserProfileByUsername,
+  changePassword,
+  changeEmail,
+  confirmEmail,
+  deleteAccount
 };
