@@ -1,31 +1,46 @@
+import { findPage } from "../utils/pagination.js";
+import { AppError } from "../middleware/errorHandler.js";
 import commentModel from "../models/comment.model.js";
 import Post from "../models/post.model.js";
+import { notify, removeCommentNotifications, NOTIFICATION_TYPE } from "../services/notification.service.js";
 
-const deleteCommentThread = async (commentId) => {
+const deleteCommentThread = async (commentId, session) => {
     const idsToDelete = [commentId];
     let cursor = 0;
 
     while (cursor < idsToDelete.length) {
         const currentId = idsToDelete[cursor];
-        const childComments = await commentModel.find({ parentComment: currentId }).select("_id");
+        const childComments = await commentModel.find({ parentComment: currentId }).select("_id").session(session);
         idsToDelete.push(...childComments.map((child) => child._id));
         cursor += 1;
     }
 
-    await commentModel.deleteMany({ _id: { $in: idsToDelete } });
+    await commentModel.deleteMany({ _id: { $in: idsToDelete } }, { session });
+    return idsToDelete; // the comment and every reply under it
 };
 
-const createComment = async (req, res) => {
+// Runs `work` in a MongoDB transaction so a comment change and its parent's
+// replyCount update are saved together or not at all.
+const inTransaction = async (work) => {
+    const session = await commentModel.startSession();
+    try {
+        return await session.withTransaction(() => work(session));
+    } finally {
+        await session.endSession();
+    }
+};
+
+const createComment = async (req, res, next) => {
     try {
         const { content } = req.body;
         const {postId} = req.params;
         const authorId = req.user.id; // JWT stores the user id as `id`
             if(!content){
-                return res.status(400).json({message: "Content is required"});
+                return next(new AppError(400, "Content is required"));
             }
             const post = await Post.findById(postId);
             if(!post){
-                return res.status(404).json({message: "Post not found"});
+                return next(new AppError(404, "Post not found"));
             }
             const comment = new commentModel({
                 content,
@@ -33,184 +48,188 @@ const createComment = async (req, res) => {
                 post: postId
             });
             await comment.save();
+            await notify({
+                recipient: post.author, actor: authorId, type: NOTIFICATION_TYPE.COMMENT,
+                post: post._id, comment: comment._id,   // one notification per comment
+            });
             res.status(201).json({ message: "Comment created successfully", comment });
     } catch (error) {
-        console.error("Error creating comment:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
 
-const getcomment = async (req, res) => {
+const getcomment = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const comment = await commentModel
             .findById(commentId)
             .populate("author", "username");
         if (!comment) {
-            return res.status(404).json({ message: "Comment not found" });
+            return next(new AppError(404, "Comment not found"));
         }
         res.status(200).json({ comment });
         
     } catch (error) {
-        console.error("Error fetching comment:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
-const getCommentsByPost = async (req, res) => {
+const getCommentsByPost = async (req, res, next) => {
     try {
         const { postId } = req.params;
-        const post = await Post.findById(postId);
-        if (!post) {
-            return res.status(404).json({ message: "Post not found" });
-        }   
-        const comments = await commentModel
-            .find({ post: postId, parentComment: null })
-            .populate("author", "username")
-            .sort({ createdAt: -1 });
-
-        const count = await commentModel.countDocuments({ post: postId, parentComment: null });
-        res.status(200).json({ comments, count });
+        // Independent queries, so run them together instead of one after another.
+        const [postExists, page, count, totalCount] = await Promise.all([
+            Post.exists({ _id: postId }),
+            findPage(commentModel, { post: postId, parentComment: null }, req.query,
+                { populate: ["author", "username"], lean: true }),
+            commentModel.countDocuments({ post: postId, parentComment: null }),
+            commentModel.countDocuments({ post: postId }),
+        ]);
+        if (!postExists) {
+            return next(new AppError(404, "Post not found"));
+        }
+        // count: top-level comments; totalCount: comments and replies.
+        res.status(200).json({ comments: page.items, count, totalCount, ...page.pagination });
     } catch (error) {
-        console.error("Error fetching comments:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }       
 };
-const getRepliesByComment = async (req, res) => {
+const getRepliesByComment = async (req, res, next) => {
     try {
         const { commentId } = req.params;
 
-        const parentComment = await commentModel.findById(commentId);
-        if (!parentComment) {
-            return res.status(404).json({ message: "Comment not found" });
+        const [parentExists, { items: replies, pagination }] = await Promise.all([
+            commentModel.exists({ _id: commentId }),
+            findPage(commentModel, { parentComment: commentId }, req.query,
+                { direction: 1, populate: ["author", "username"], lean: true }),
+        ]);
+        if (!parentExists) {
+            return next(new AppError(404, "Comment not found"));
         }
 
-        const replies = await commentModel
-            .find({ parentComment: commentId })
-            .populate("author", "username")
-            .sort({ createdAt: 1 });
-
-        res.status(200).json({ replies });
+        res.status(200).json({ replies, ...pagination });
     } catch (error) {
-        console.error("Error fetching replies:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
-const editComment = async (req, res) => {
+const editComment = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const { content } = req.body;
         const authorId = req.user.id; // JWT stores the user id as `id`
 
         if (!content) {
-            return res.status(400).json({ message: "Content is required" });
+            return next(new AppError(400, "Content is required"));
         }
 
         const comment = await commentModel.findById(commentId);
         if (!comment) {
-            return res.status(404).json({ message: "Comment not found" });
+            return next(new AppError(404, "Comment not found"));
         }
         if (comment.author.toString() !== authorId) {
-            return res.status(403).json({ message: "Unauthorized to edit this comment" });
+            return next(new AppError(403, "Unauthorized to edit this comment"));
         }
         comment.content = content;
         await comment.save();
         const itemType = comment.parentComment ? "Reply" : "Comment";
         res.status(200).json({ message: `${itemType} updated successfully`, comment });
     } catch (error) {
-        console.error("Error editing comment:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
-const deleteComment = async (req, res) => {
+const deleteComment = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const authorId = req.user.id; // JWT stores the user id as `id`
         const comment = await commentModel.findById(commentId);
         if (!comment) {
-            return res.status(404).json({ message: "Comment not found" });
+            return next(new AppError(404, "Comment not found"));
         }   
         if (comment.author.toString() !== authorId) {
-            return res.status(403).json({ message: "Unauthorized to delete this comment" });
+            return next(new AppError(403, "Unauthorized to delete this comment"));
         }
 
-        if (comment.parentComment) {
-            await commentModel.findByIdAndUpdate(comment.parentComment, {
-                $inc: { replyCount: -1 }
-            });
-        }
-
-        await deleteCommentThread(comment._id);
+        const deletedIds = await inTransaction(async (session) => {
+            if (comment.parentComment) {
+                // Atomic decrement that never goes below zero.
+                await commentModel.updateOne(
+                    { _id: comment.parentComment, replyCount: { $gt: 0 } },
+                    { $inc: { replyCount: -1 } },
+                    { session }
+                );
+            }
+            return deleteCommentThread(comment._id, session);
+        });
+        // After the delete committed: drop notifications for the comment and its whole thread.
+        await removeCommentNotifications(deletedIds);
 
         const itemType = comment.parentComment ? "Reply" : "Comment";
         res.status(200).json({ message: `${itemType} deleted successfully` });
     } catch (error) {
-        console.error("Error deleting comment:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }    };   
 
-const replyToComment = async (req, res) => {
+const replyToComment = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const { content } = req.body;
         const authorId = req.user.id;
-        const parentComment = await commentModel.findById(commentId);
-        if (!parentComment) {
-            return res.status(404).json({ 
-                success: false, 
-                message: "Parent comment not found" });
+        if (!content) {
+            return next(new AppError(400, "Content is required"));
         }
 
-        if (!content) {
-            return res.status(400).json({ 
-                success: false,
-                message: "Content is required" });
-        }
-        const comment = new commentModel({
-            content,
-            author: authorId,
-            post: parentComment.post,
-            parentComment: commentId,
-        });  
-        await comment.save();
-        parentComment.replyCount += 1;
-        await parentComment.save();
+        const { reply: comment, parentComment } = await inTransaction(async (session) => {
+            const parentComment = await commentModel.findById(commentId).select("post author").session(session);
+            if (!parentComment) throw new AppError(404, "Parent comment not found");
+
+            const [reply] = await commentModel.create([{
+                content,
+                author: authorId,
+                post: parentComment.post,
+                parentComment: commentId,
+            }], { session });
+            // $inc is atomic: concurrent replies cannot overwrite each other's count.
+            await commentModel.updateOne({ _id: commentId }, { $inc: { replyCount: 1 } }, { session });
+            return { reply, parentComment };
+        });
+        // Only the person replied to is notified, not the post author.
+        await notify({
+            recipient: parentComment.author, actor: authorId, type: NOTIFICATION_TYPE.REPLY,
+            post: parentComment.post, comment: comment._id,
+        });
         res.status(201).json({ message: "Reply created successfully", comment });
     } catch (error) {
-        console.error("Error replying to comment:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }   
 
         };
 
-const editReply = async (req, res) => {
+const editReply = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const reply = await commentModel.findById(commentId);
 
         if (!reply || !reply.parentComment) {
-            return res.status(404).json({ message: "Reply not found" });
+            return next(new AppError(404, "Reply not found"));
         }
 
-        return editComment(req, res);
+        return editComment(req, res, next);
     } catch (error) {
-        console.error("Error editing reply:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
 
-const deleteReply = async (req, res) => {
+const deleteReply = async (req, res, next) => {
     try {
         const { commentId } = req.params;
         const reply = await commentModel.findById(commentId);
 
         if (!reply || !reply.parentComment) {
-            return res.status(404).json({ message: "Reply not found" });
+            return next(new AppError(404, "Reply not found"));
         }
 
-        return deleteComment(req, res);
+        return deleteComment(req, res, next);
     } catch (error) {
-        console.error("Error deleting reply:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
 

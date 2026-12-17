@@ -1,6 +1,6 @@
 import { v2 as cloudinary } from 'cloudinary';
 import { CloudinaryStorage } from 'multer-storage-cloudinary';
-import multer from 'multer';
+import { createImageUpload } from '../middleware/upload.js';
 
 // 1. Configure Cloudinary with your .env keys
 cloudinary.config({
@@ -19,8 +19,8 @@ const storage = new CloudinaryStorage({
     },
 });
 
-// 3. Create the 'upload' middleware
-const upload = multer({ storage: storage });
+// 3. Create the 'upload' middleware (size/type limits live in middleware/upload.js)
+const upload = createImageUpload(storage);
 
 const getUploadedFileUrl = (file) => {
     if (!file) return undefined;

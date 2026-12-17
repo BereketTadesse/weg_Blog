@@ -1,39 +1,19 @@
+import { findPage } from "../utils/pagination.js";
+import { AppError } from "../middleware/errorHandler.js";
 import User from "../models/user.model.js";
 import Post from "../models/post.model.js";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
+import bcrypt from "bcrypt";
 import sendEmail from "../utils/sendEmails.js";
 import { getUploadedFileUrl } from "../config/cloudinary.js";
+import { notify, removeNotification, disconnectUser, NOTIFICATION_TYPE } from "../services/notification.service.js";
 
-const createUser = async (req, res) => {
-  try {
-    const { username, email, password, role } = req.body;
-    // Checks if all fields are provided
-    if (!username || !email || !password || !role) {
-      return res.status(400).json({ message: "All fields are required" });
-    }
-    // Checks if the user with the provided email already exists
-    const userExists = await User.findOne({ email });
-    if (userExists) {
-      return res
-        .status(400)
-        .json({ message: "User with this email already exists" });
-    }
+const authCookieOptions = { httpOnly: true, secure: true, sameSite: "none", path: "/" };
 
-    const verificationToken = crypto.randomBytes(32).toString("hex");
-
-    // Creates a new user
-    const user = await User.create({
-      username,
-      email,
-      password,
-      role,
-      verificationToken,
-      verificationTokenExpires: Date.now() + 3600000, // Token expires in 1 hour
-    });
-
+const verificationEmail = (user, verificationToken) => {
     const verificationUrl = `https://weg-blog-nine.vercel.app/verify/${verificationToken}`;
-    const emailOptions = {
+    return {
       email: user.email,
       subject: "Verify your Weg Blog account",
       html: `
@@ -64,83 +44,175 @@ ${verificationUrl}
 
 This verification link expires in 1 hour.`,
     };
-    // We use await here so we know if the email actually sent
-    await sendEmail(emailOptions);
-    res
-      .status(201)
-      .json({ message: "User created successfully", user: { username, email } });
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      errorName: error.name,
-      errorMessage: error.message,
-      stackTrace: error.stack,
-      fullError: error,
-      message: "Error getting user",
-      error,
+};
+
+const createUser = async (req, res, next) => {
+  let session;
+  let emailFailed = false;
+  try {
+    const { username, email, password } = req.body || {};
+    if (!username || !email || !password) {
+      return next(new AppError(400, "All fields are required"));
+    }
+    const userExists = await User.findOne({ email });
+    if (userExists) {
+      return next(new AppError(409, "User with this email already exists"));
+    }
+
+    const verificationToken = crypto.randomBytes(32).toString("hex");
+    session = await User.startSession();
+    // Use explicit transaction control: automatically retrying the whole
+    // transaction callback could send the verification email multiple times.
+    session.startTransaction();
+    const [user] = await User.create([{
+      username,
+      email,
+      password,
+      role: "user",
+      verificationToken,
+      verificationEmailRequestedAt: new Date(),
+      verificationTokenExpires: Date.now() + 3600000,
+    }], { session });
+
+    try {
+      await sendEmail(verificationEmail(user, verificationToken));
+    } catch (error) {
+      emailFailed = true;
+      throw error;
+    }
+    await session.commitTransaction();
+    return res.status(201).json({
+      message: "User created successfully",
+      user: { username: user.username, email: user.email },
     });
+  } catch (error) {
+    if (session?.inTransaction()) {
+      try {
+        await session.abortTransaction();
+      } catch {
+        console.error("Unable to abort registration transaction");
+      }
+    }
+    if (emailFailed) {
+      return next(new AppError(503, "Verification email could not be sent. Account was not registered. Please try registering again."));
+    }
+    if (error.code === 11000) {
+      return next(new AppError(409, "Username or email already exists"));
+    }
+    if (error.name === "ValidationError") {
+      return next(new AppError(400, "Invalid registration details"));
+    }
+    return next(error);
+  } finally {
+    if (session) {
+      try {
+        await session.endSession();
+      } catch {
+        console.error("Unable to close registration session");
+      }
+    }
   }
 };
 
-const verifyUser = async (req, res) => {
+const resendVerification = async (req, res, next) => {
+  const email = req.body?.email;
+  if (typeof email !== "string" || email.trim().length > 254 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    return next(new AppError(400, "A valid email address is required"));
+  }
+
+  const message = "If this account needs verification, an email will be sent. Please wait 60 seconds before requesting another.";
+  try {
+    const now = Date.now();
+    const verificationToken = crypto.randomBytes(32).toString("hex");
+    // Claim the cooldown and rotate the token atomically, including across servers.
+    // Return the old document so a failed delivery can restore its previous token.
+    const previous = await User.findOneAndUpdate({
+      email: email.trim().toLowerCase(),
+      isverified: false,
+      $or: [
+        { verificationEmailRequestedAt: { $exists: false } },
+        { verificationEmailRequestedAt: null },
+        { verificationEmailRequestedAt: { $lte: new Date(now - 60000) } },
+      ],
+    }, {
+      $set: {
+        verificationToken,
+        verificationTokenExpires: new Date(now + 3600000),
+        verificationEmailRequestedAt: new Date(now),
+      },
+    }, { new: false });
+
+    // Unknown, verified, and cooldown-limited accounts receive the same response.
+    if (!previous) return res.status(200).json({ message });
+
+    try {
+      await sendEmail(verificationEmail(previous, verificationToken));
+    } catch (error) {
+      const restore = { $unset: { verificationEmailRequestedAt: 1 } };
+      for (const field of ["verificationToken", "verificationTokenExpires"]) {
+        if (previous[field] != null) {
+          restore.$set ??= {};
+          restore.$set[field] = previous[field];
+        } else {
+          restore.$unset[field] = 1;
+        }
+      }
+      // Do not overwrite a newer resend or an already-verified account.
+      await User.updateOne({ _id: previous._id, isverified: false, verificationToken }, restore);
+      console.error("Verification email delivery failed");
+      return next(new AppError(503, "Unable to send verification email. Please try again."));
+    }
+    return res.status(200).json({ message });
+  } catch (error) {
+        return next(error);
+    }
+};
+
+const verifyUser = async (req, res, next) => {
   try {
     const { verificationToken } = req.params;
-    const user = await User.findOne({
+    // Consume the current token atomically so a replaced token cannot be used.
+    const user = await User.findOneAndUpdate({
       verificationToken,
+      isverified: false,
       verificationTokenExpires: { $gt: Date.now() },
+    }, {
+      $set: { isverified: true },
+      $unset: { verificationToken: 1, verificationTokenExpires: 1, verificationEmailRequestedAt: 1 },
     });
     if (!user) {
-      return res.status(404).json({ message: "User not found" });
+      return next(new AppError(400, "Invalid or expired verification token"));
     }
-    user.isverified = true;
-    user.verificationToken = undefined;
-    user.verificationTokenExpires = undefined;
-    await user.save();
-    res.status(200).json({ message: "User verified successfully" });
+    return res.status(200).json({ message: "User verified successfully" });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      errorName: error.name,
-      errorMessage: error.message,
-      stackTrace: error.stack,
-      fullError: error,
-      message: "Error getting user",
-      error,
-    });
-  }
+        return next(error);
+    }
 };
 
-const loginuser = async (req, res) => {
+const loginuser = async (req, res, next) => {
   try {
     const { email, password } = req.body;
     // Checks if all fields are provided
     if (!email || !password) {
-      return res.status(400).json({ message: "All fields are required" });
+      return next(new AppError(400, "All fields are required"));
     }
     // Finds the user with the provided email
     const user = await User.findOne({ email });
     if (!user) {
-      return res
-        .status(400)
-        .json({
-          message: "User with this email does not exist please register first",
-        });
+      return next(new AppError(401, "Invalid email or password"));
     }
 
-    if (!user.isverified) {
-      return res.status(400).json({ message: "User not verified" });
-    }
     // Compares the provided password with the user's password
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
-      return res.status(400).json({ message: "Invalid password" });
+      return next(new AppError(401, "Invalid email or password"));
     }
 
+    if (!user.isverified) return next(new AppError(403, "User not verified"));
     const token = user.generateToken();
     res.cookie("token", token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "none",
+      ...authCookieOptions,
       maxAge: 24 * 60 * 60 * 1000,
     });
 
@@ -150,21 +222,16 @@ const loginuser = async (req, res) => {
       user: { id: user._id, username: user.username, email: user.email, role: user.role },
     });
   } catch (error) {
-    // Logs the error if the user is not logged in successfully
-    console.error(error);
-  }
+        return next(error);
+    }
 };
 
-const forgotPassword = async (req, res) => {
+const forgotPassword = async (req, res, next) => {
   try {
     const { email } = req.body;
     const user = await User.findOne({ email });
     if (!user) {
-      return res
-        .status(400)
-        .json({
-          message: "User with this email does not exist please register first",
-        });
+      return next(new AppError(404, "User not found"));
     }
     const resetToken = crypto.randomBytes(32).toString("hex");
     user.resetPasswordToken = resetToken;
@@ -206,32 +273,47 @@ This reset link expires in 1 hour.`,
     await sendEmail(emailOptions);
     return res.status(200).json({ message: "Password reset email sent successfully" });
   } catch (error) {
-    return res.status(500).json({ message: "Error sending password reset email", error });
-  }
+        return next(error);
+    }
 };
 
-const resetPassword = async (req, res) => {
+const resetPassword = async (req, res, next) => {
   try {
     const { token } = req.params;
-    const { password } = req.body;
-    const user = await User.findOne({
+    const { password } = req.body || {};
+    if (typeof password !== "string" || password.length < 8) {
+      return next(new AppError(400, "Password must be at least 8 characters"));
+    }
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
+      return next(new AppError(400, "Invalid or expired token"));
+    }
+    // Hash explicitly: query updates do not run the password save hook.
+    const passwordHash = await bcrypt.hash(password, 10);
+    const user = await User.findOneAndUpdate({
       resetPasswordToken: token,
       resetPasswordExpires: { $gt: Date.now() },
+    }, {
+      $set: { password: passwordHash },
+      $unset: { resetPasswordToken: 1, resetPasswordExpires: 1 },
+      $inc: { sessionVersion: 1 },
+    }, {
+      returnDocument: "after",
     });
     if (!user) {
-      return res.status(400).json({ message: "Invalid or expired token" });
+      return next(new AppError(400, "Invalid or expired token"));
     }
-    user.password = password;
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpires = undefined;
-    await user.save();
-    return res.status(200).json({ message: "Password reset successfully" });
+    // All old logins are now invalid (sessionVersion changed). Open notification
+    // streams were authorized with those logins, so hang them up right away; a
+    // reconnect with an old login is then rejected by `protect`.
+    disconnectUser(user._id);
+    res.clearCookie("token", authCookieOptions);
+    return res.status(200).json({ message: "Password reset successfully. Please log in again." });
   } catch (error) {
-    return res.status(500).json({ message: "Error resetting password", error });
-  }
+        return next(error);
+    }
 };
 
-const updateProfile = async (req, res) => {
+const updateProfile = async (req, res, next) => {
   try {
     // 1. Get user ID from the verifyToken middleware
     const userId = req.user.id;
@@ -261,11 +343,11 @@ const updateProfile = async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       userId,
       { $set: updateFields },
-      { new: true, runValidators: true }
+      { returnDocument: "after", runValidators: true }
     ).select("-password");
 
     if (!updatedUser) {
-      return res.status(404).json({ success: false, message: "User not found" });
+      return next(new AppError(404, "User not found"));
     }
 
     res.status(200).json({
@@ -274,244 +356,128 @@ const updateProfile = async (req, res) => {
       user: updatedUser,
     });
   } catch (error) {
-    console.error("Update Error:", error);
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-const logoutuser = async (req, res) => {
-  try {
-    const { email } = req.body;
-    const user = await User.findOne({ email });
-    if (!user) {
-      return res
-        .status(400)
-        .json({
-          message: "User with this email does not exist please register first",
-        });
+        return next(error);
     }
-    res.clearCookie("token");
-    return res.status(200).json({ message: "User logged out successfully" });
-  } catch (error) {
-    return res.status(500).json({ message: "Error logging out user", error });
-  }
 };
 
-const getuser = async (req, res) => {
+const logoutuser = async (req, res, next) => {
+  res.clearCookie("token", authCookieOptions);
+  return res.status(200).json({ message: "User logged out successfully" });
+};
+
+const getuser = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id).select("-password");
+    // Never send the password hash, one-time tokens or the session version to the browser.
+    const user = await User.findById(req.user.id).select(
+      "-password -verificationToken -verificationTokenExpires -verificationEmailRequestedAt " +
+      "-resetPasswordToken -resetPasswordExpires -sessionVersion"
+    );
     if (!user) {
-      return res.status(400).json({ message: "User not found" });
+      return next(new AppError(404, "User not found"));
     }
     return res.status(200).json({ user });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      errorName: error.name,
-      errorMessage: error.message,
-      stackTrace: error.stack,
-      fullError: error,
-      message: "Error getting user",
-      error,
+        return next(error);
+    }
+};
+const getUserProfile = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const targetUser = await User.findById(id).select("username profileDetail followers following createdAt");
+    if (!targetUser) return next(new AppError(404, "User not found"));
+    const stats = {
+      followersCount: targetUser.followers.length,
+      followingCount: targetUser.following.length,
+      postsCount: await Post.countDocuments({ author: id, status: "published" }),
+    };
+    const isFollowing = targetUser.followers.some((follower) => follower.toString() === req.user.id);
+    const select = "username profileDetail.fullName profileDetail.profilePic";
+    const followers = await findPage(User, { _id: { $in: targetUser.followers } }, req.query, { select });
+    const following = await findPage(User, { _id: { $in: targetUser.following } }, req.query, { select });
+    return res.json({
+      user: { _id: targetUser._id, username: targetUser.username, profileDetail: targetUser.profileDetail,
+        followers: followers.items, following: following.items, createdAt: targetUser.createdAt },
+      stats, isFollowing,
+      followersPagination: followers.pagination,
+      followingPagination: following.pagination,
     });
+  } catch (error) { return next(error); }
+};
+
+// Both sides of a follow change in one transaction, so "A follows B" and
+// "B has follower A" are always saved together or not at all. The filters on
+// `following` make the updates idempotent under concurrent requests.
+const changeFollow = (follow) => async (req, res, next) => {
+  const userId = req.user.id;
+  const { targetUserId } = req.params;
+  if (userId === targetUserId) {
+    return next(new AppError(400, follow ? "You cannot follow yourself" : "You cannot unfollow yourself"));
+  }
+
+  let session;
+  try {
+    session = await User.startSession();
+    await session.withTransaction(async () => {
+      const target = await User.exists({ _id: targetUserId }).session(session);
+      if (!target) throw new AppError(404, "User not found");
+
+      const changed = await User.updateOne(
+        follow
+          ? { _id: userId, following: { $ne: targetUserId } }
+          : { _id: userId, following: targetUserId },
+        follow ? { $addToSet: { following: targetUserId } } : { $pull: { following: targetUserId } },
+        { session }
+      );
+      if (changed.matchedCount === 0) {
+        const me = await User.exists({ _id: userId }).session(session);
+        if (!me) throw new AppError(404, "User not found");
+        throw new AppError(409, follow ? "You are already following this user" : "You are not following this user");
+      }
+
+      await User.updateOne(
+        { _id: targetUserId },
+        follow ? { $addToSet: { followers: userId } } : { $pull: { followers: userId } },
+        { session }
+      );
+    });
+    // Notify only after the transaction committed: the follow really happened.
+    const event = { recipient: targetUserId, actor: userId, type: NOTIFICATION_TYPE.FOLLOW };
+    await (follow ? notify(event) : removeNotification(event));
+    return res.status(200).json({ message: follow ? "User followed successfully" : "User unfollowed successfully" });
+  } catch (error) {
+    return next(error);
+  } finally {
+    await session?.endSession();
   }
 };
-const getUserProfile = async (req, res) => {
+
+const followUser = changeFollow(true);
+const unfollowUser = changeFollow(false);
+
+const listConnections = (field, totalKey) => async (req, res, next) => {
   try {
-    const { id } = req.params; // The ID of the profile being viewed
-    const currentUserId = req.user.id; // The ID of the logged-in user (from JWT middleware)
-
-    // 1. Find the target user
-    const targetUser = await User.findById(id)
-      .select("username profileDetail followers following createdAt")
-      .populate("followers", "username profileDetail.fullName profileDetail.profilePic")
-      .populate("following", "username profileDetail.fullName profileDetail.profilePic");
-
-    if (!targetUser) {
-      return res.status(404).json({ message: "User not found" });
-    }
-
-    // 2. Get the post count for this user
-    const postsCount = await Post.countDocuments({ author: id });
-
-    // 3. Check if the current user is following the target user
-    const isFollowing = targetUser.followers.some(
-      (follower) => follower._id.toString() === currentUserId
-    );
-
-    const followers = targetUser.followers.map((follower) => ({
-      _id: follower._id,
-      username: follower.username,
-      profileDetail: follower.profileDetail,
+    const user = await User.findById(req.params.id || req.user.id).select(field);
+    if (!user) return next(new AppError(404, "User not found"));
+    const ids = user[field];
+    const { items, pagination } = await findPage(User, { _id: { $in: ids } }, req.query,
+      { select: "username profileDetail.profilePic followers following" });
+    const connections = items.map((item) => ({
+      _id: item._id, id: item.id, username: item.username, profileDetail: item.profileDetail,
+      followersCount: item.followersCount, followingCount: item.followingCount,
     }));
-
-    const following = targetUser.following.map((followedUser) => ({
-      _id: followedUser._id,
-      username: followedUser.username,
-      profileDetail: followedUser.profileDetail,
-    }));
-
-    // 4. Send back the combined data
-    res.json({
-      user: {
-        _id: targetUser._id,
-        username: targetUser.username,
-        profileDetail: targetUser.profileDetail,
-        followers,
-        following,
-        createdAt: targetUser.createdAt,
-      },
-      stats: {
-        followersCount: targetUser.followers.length,
-        followingCount: targetUser.following.length,
-        postsCount: postsCount
-      },
-      isFollowing: isFollowing
-    });
-  } catch (error) {
-    res.status(500).json({ message: "Server error", error: error.message });
-  }
+    return res.status(200).json({ success: true, [totalKey]: ids.length, [field]: connections, ...pagination });
+  } catch (error) { return next(error); }
 };
+const getFollowers = listConnections("followers", "totalFollowers");
+const getFollowing = listConnections("following", "totalFollowing");
 
-const followUser = async (req, res) => {
-  try {
-    const userId = req.user.id; 
-    const { targetUserId } = req.params;
-
-    if (userId === targetUserId) {
-      return res.status(400).json({ message: "You cannot follow yourself" });
-    }
-    
-    const user = await User.findById(userId);
-    const targetUser = await User.findById(targetUserId);
-
-    if (!targetUser) {
-      return res.status(404).json({ message: "Target user not found" });
-    }
-
-    if (user.following.includes(targetUserId)) {
-      return res.status(400).json({ message: "You are already following this user" });
-    }
-    
-    user.following.push(targetUserId);
-    targetUser.followers.push(userId);
-    await user.save();
-    await targetUser.save();
-    return res.status(200).json({ message: "User followed successfully" });
-  } catch (error) {
-    return res.status(500).json({ message: "Error following user", error , stackTrace: error.stack});  }
-};
-
-const unfollowUser = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { targetUserId } = req.params;
-
-    if (userId === targetUserId) {
-      return res.status(400).json({ message: "You cannot unfollow yourself" });
-    }
-    
-    const user = await User.findById(userId);
-    const targetUser = await User.findById(targetUserId);
-    
-    if (!targetUser) {
-      return res.status(404).json({ message: "Target user not found" });
-    }
-    if (!user.following.includes(targetUserId)) {
-      return res.status(400).json({ message: "You are not following this user" });
-    }
-    
-    user.following.pull(targetUserId);
-    targetUser.followers.pull(userId);
-    await user.save();
-    await targetUser.save();
-    return res.status(200).json({ message: "User unfollowed successfully" });
-    
-  } catch (error) {
-    return res.status(500).json({ message: "Error unfollowing user", error });
-  }
-}
-
-// Add the missing closing brace above
-
-const getFollowers = async (req, res) => {
-  try {
-    const userId = req.params.id || req.user.id;
-    const user = await User.findById(userId)
-      .populate("followers", "username profileDetail.profilePic followers following")
-      .select("followers");
-
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    const followers = user.followers.map((follower) => {
-      const followerObject = follower.toObject();
-      return {
-        _id: followerObject._id,
-        username: followerObject.username,
-        profileDetail: followerObject.profileDetail,
-        followersCount: followerObject.followersCount,
-        followingCount: followerObject.followingCount,
-        id: followerObject.id,
-      };
-    });
-
-    res.status(200).json({ 
-      success: true,
-      totalFollowers: user.followersCount,
-      followers,
-    });
-  } catch (error) {
-    return res.status(500).json({ message: "Error getting followers", error , stackTrace: error.stack});
-  }
-};
-const getFollowing = async (req, res) => {
-  try {
-    const userId = req.params.id || req.user.id;
-    const user = await User.findById(userId)
-      .populate("following", "username profileDetail.profilePic followers following")
-      .select("following");
-
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    const following = user.following.map((followedUser) => {
-      const followedUserObject = followedUser.toObject();
-      return {
-        _id: followedUserObject._id,
-        username: followedUserObject.username,
-        profileDetail: followedUserObject.profileDetail,
-        followersCount: followedUserObject.followersCount,
-        followingCount: followedUserObject.followingCount,
-        id: followedUserObject.id,
-      };
-    });
-
-    res.status(200).json({ 
-      success: true,
-      totalFollowing: user.followingCount,
-      following,
-    });
-  } catch (error) {
-    return res.status(500).json({ message: "Error getting following",
-       error,
-       stackTrace: error.stack});
-  }
-};
 export {
   createUser,
   loginuser,
   logoutuser,
   getuser,
   verifyUser,
+  resendVerification,
   forgotPassword,
   resetPassword,
   updateProfile,

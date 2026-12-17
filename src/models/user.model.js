@@ -1,3 +1,4 @@
+import { EMAIL_PATTERN, EMAIL_MAX_LENGTH } from "../utils/validationRules.js";
 
 import mongoose from "mongoose";
 import bcrypt from "bcrypt";
@@ -15,8 +16,9 @@ const userSchema= new mongoose.Schema({
         unique: true,
         trim: true,
         lowercase: true,
-        // This Regex checks for the @ and the .extension
-        match: [/^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/, 'Please fill a valid email address']
+        // Keep email validation consistent with the API.
+        maxlength: EMAIL_MAX_LENGTH,
+        match: [EMAIL_PATTERN, 'Please fill a valid email address']
     },
     password:{
         type: String,
@@ -54,7 +56,7 @@ const userSchema= new mongoose.Schema({
     },
     profileDetail: {
         fullName: { type: String, default: "" },
-        bio: { type: String, default: "" },
+        bio: { type: String, default: "", maxlength: 500 },
         profilePic: { type: String, default: "default-avatar.png" }, // URL string
         birthDate: { type: Date },
         location: { type: String },
@@ -62,8 +64,10 @@ const userSchema= new mongoose.Schema({
     },
     verificationToken: String,
     verificationTokenExpires: Date,
+    verificationEmailRequestedAt: Date,
     resetPasswordToken: String,
     resetPasswordExpires: Date,
+    sessionVersion: { type: Number, default: 0 },
 
 
 },
@@ -81,18 +85,11 @@ userSchema.virtual("followingCount").get(function(){
     return Array.isArray(this.following) ? this.following.length : 0;
 }); 
 userSchema.pre('save' ,async function(){
-    try {
-        
-        if(!this.isModified('password')){
-            return ;
-        }
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(this.password, salt);
-        this.password = hashedPassword;
-    
-    } catch (error) {
+    if(!this.isModified('password')){
+        return;
     }
-     
+    const salt = await bcrypt.genSalt(10);
+    this.password = await bcrypt.hash(this.password, salt);
 });
 
 userSchema.methods.comparePassword = async function(password){
@@ -103,11 +100,8 @@ userSchema.methods.comparePassword = async function(password){
     }
 };
  userSchema.methods.generateToken = function(){
-    try {
-        return jwt.sign({id: this._id}, process.env.JWT_SECRET, {expiresIn: "1d"});
-    } catch (error) {
-        return false;
-    }
+    return jwt.sign({id: this._id, sessionVersion: this.sessionVersion ?? 0},
+        process.env.JWT_SECRET, {expiresIn: "1d"});
 };
 
 const User = mongoose.model("User", userSchema);

@@ -1,7 +1,4 @@
 import mongoose from "mongoose";
-import dotenv from "dotenv";
-
-dotenv.config();
 
 const connectDB = async () => {
   try {
@@ -19,5 +16,7 @@ const connectDB = async () => {
     throw error;
   }
 };
+
+export const disconnectDB = () => mongoose.disconnect();
 
 export default connectDB;

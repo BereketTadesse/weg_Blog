@@ -36,6 +36,9 @@ const commentSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // Optional: You can add a virtual to count the likes easily
+commentSchema.index({ post: 1, parentComment: 1, _id: -1 });
+commentSchema.index({ parentComment: 1, _id: 1 });
+
 commentSchema.virtual('likeCount').get(function() {
     return this.likes.length;
 });

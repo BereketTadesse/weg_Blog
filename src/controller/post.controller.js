@@ -1,16 +1,36 @@
+import { findPage } from "../utils/pagination.js";
+import { AppError } from "../middleware/errorHandler.js";
 import Post from "../models/post.model.js";
 import Comment from "../models/comment.model.js";
 import mongoose from "mongoose";
 import { getUploadedFileUrl } from "../config/cloudinary.js";
+import { notify, removeNotification, removePostNotifications, NOTIFICATION_TYPE } from "../services/notification.service.js";
+
+// Post lists: plain objects plus each post's author name and picture.
+const LIST_OPTIONS = { populate: ["author", "username profileDetail.profilePic"], lean: true };
+
+/**
+ * Adds `commentsCount` (comments and replies) to each post with one grouped
+ * query, so clients don't need a comments request per post just for the number.
+ */
+const withCommentCounts = async (posts) => {
+    if (posts.length === 0) return posts;
+    const counts = await Comment.aggregate([
+        { $match: { post: { $in: posts.map((post) => post._id) } } },
+        { $group: { _id: "$post", count: { $sum: 1 } } },
+    ]);
+    const byPost = new Map(counts.map(({ _id, count }) => [_id.toString(), count]));
+    return posts.map((post) => ({ ...post, commentsCount: byPost.get(post._id.toString()) ?? 0 }));
+};
 
 
-const createPost = async (req, res) => {
+const createPost = async (req, res, next) => {
 try {
     const { title, content, category, status } = req.body;
     const authorId = req.user.id; // JWT stores the user id as `id`
 
     if (!title || !content || !category|| !status) {
-        return res.status(400).json({ message: "All fields are required" });
+        return next(new AppError(400, "All fields are required"));
     }
     const featuredImageURL = getUploadedFileUrl(req.file);
     const post = new Post({
@@ -22,16 +42,15 @@ try {
         featuredImage: featuredImageURL || undefined
     });
 
-    await post.save();
+    await post.saveWithUniqueSlug();
     res.status(201).json({ message: "Post created successfully", post });
 
 } catch (error) {
-    console.error("Error creating post:", error);
-    res.status(500).json({ message: "Internal server error" });
-}
+        return next(error);
+    }
 };
 
-const updatePost= async(req,res) =>{
+const updatePost= async (req, res, next) =>{
     try {
         const { postId } = req.params;
         const { title, content, category,status} = req.body || {};
@@ -39,16 +58,17 @@ const updatePost= async(req,res) =>{
 
         const post = await Post.findById(postId);
         if (!post) {
-            return res.status(404).json({ message: "Post not found" });
+            return next(new AppError(404, "Post not found"));
         }
         if (post.author.toString() !== authorId) {
-            return res.status(403).json({ message: "You are not authorized to update this post" });
+            return next(new AppError(403, "You are not authorized to update this post"));
         }
         if (!title && !content && !category && !status && !req.file) {
-            return res.status(400).json({ message: "Provide at least one field to update" });
+            return next(new AppError(400, "Provide at least one field to update"));
         }
         
-        // Update fields if they are provided
+        // Update fields if they are provided. The slug is intentionally kept,
+        // so existing links to this post keep working after a title edit.
         if (title) post.title = title;
         if (content) post.content = content;
         if (category) post.category = category;
@@ -62,240 +82,171 @@ const updatePost= async(req,res) =>{
         res.status(200).json({ message: "Post updated successfully", post });
         
     } catch (error) {
-        console.error("Error updating post:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 }; 
 
-const deletePost = async (req, res) => {
+const deletePost = async (req, res, next) => {
     try {
         const { postId } = req.params;
         const authorId = req.user.id; // JWT stores the user id as `id`
         const post = await Post.findById(postId);
         if (!post) {
-            return res.status(404).json({ message: "Post not found" });
+            return next(new AppError(404, "Post not found"));
         }
         if (post.author.toString() !== authorId) {
-            return res.status(403).json({ message: "You are not authorized to delete this post" });
+            return next(new AppError(403, "You are not authorized to delete this post"));
         }
         await post.deleteOne();
         // Also delete all comments associated with this post
         await Comment.deleteMany({ post: postId });
+        // And every notification about it: likes, comments and replies.
+        await removePostNotifications(postId);
         res.status(200).json({ message: "Post and associated comments deleted successfully" });
     } catch (error) {
-        console.error("Error deleting post:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
 
-const getAllPosts = async (req, res) => {
+const getAllPosts = async (req, res, next) => {
     try {
-        const limit = parseInt(req.query.limit) || 10; // Default to 10 posts per page
-        const after = req.query.after; // ID of the last post from the previous page
-        let query = { status: "published" }; // Only fetch published posts
-        if (after) {
-            query._id = { $lt: after }; // Fetch posts with IDs less than the 'after' ID
+        const { items, pagination } = await findPage(Post, { status: "published" }, req.query, LIST_OPTIONS);
+        return res.status(200).json({ success: true, data: await withCommentCounts(items), ...pagination });
+    } catch (error) { return next(error); }
+};
+
+const getdraftPosts = async (req, res, next) => {
+    try {
+        const authorId = req.user.id;
+        if (req.params.authorId && req.params.authorId.toLowerCase() !== authorId.toString().toLowerCase()) {
+            return next(new AppError(403, "You are not authorized to view these drafts"));
         }
-        const posts = await Post.find(query)
-            .populate("author", "username profileDetail.profilePic")
-            .sort({ createdAt: -1 }) // Show newest posts first
-            .limit(limit);
-
-        const lastpost = posts.length > 0 ? posts[posts.length - 1] : null;
-        const totalPosts = await Post.countDocuments(query); // Get the most recent post
-        
-      res.status(200).json({
-      success: true,
-      data: posts,
-      nextcursor: lastpost ? lastpost._id : null, // Send the ID of the last post for pagination
-      hasnextpage: lastpost ? totalPosts > limit : false // Indicate if there are more posts to fetch
-    });
-    } catch (error) {
-        console.error("Error fetching posts:", error);
-        res.status(500).json({ message: "Internal server error" });
-    }
+        const { items, pagination } = await findPage(Post, { author: authorId, status: "draft" }, req.query, LIST_OPTIONS);
+        return res.status(200).json({ success: true, count: items.length, posts: await withCommentCounts(items), ...pagination });
+    } catch (error) { return next(error); }
 };
 
-const getdraftPosts = async (req, res) => {
+const getPostsByAuthor = async (req, res, next) => {
     try {
-        const authorId = req.params.authorId || req.user.id; // Use route authorId when provided, otherwise fall back to the logged-in user
-        const posts = await Post.find({ author: authorId, status: "draft" })
-            .populate("author", "username profileDetail.profilePic")
-            .sort({ createdAt: -1 }); // Show newest posts first
-
-        res.status(200).json({ 
-            success: true, 
-            count: posts.length, 
-            posts 
-        });
-
-    } catch (error) {
-        console.error("Error fetching draft posts:", error);
-        res.status(500).json({ message: "Internal server error" });
-    };
-}
-const getPostsByAuthor = async (req, res) => {
-    try {
-        // 1. Get the Author ID from the URL params 
-        // Example route: /api/posts/user/:authorId
-        const { authorId } = req.params;
-
-        // 2. Search for all posts where the 'author' field matches that ID
-        const posts = await Post.find({ author: authorId ,status: "published"})
-            .populate("author", "username profileDetail.profilePic")
-            .sort({ createdAt: -1 }); // Show newest posts first
-
-        // 3. Check if we found anything
-        if (!posts || posts.length === 0) {
-            return res.status(200).json({ 
-                success: true, 
-                message: "This user hasn't posted anything yet.",
-                posts: [] 
-            });
-        }
-
-        res.status(200).json({ 
-            success: true, 
-            count: posts.length, 
-            posts 
-        });
-
-    } catch (error) {
-        console.error("Error fetching user posts:", error);
-        res.status(500).json({ message: "Internal server error" });
-    }
+        const { items, pagination } = await findPage(Post,
+            { author: req.params.authorId, status: "published" }, req.query, LIST_OPTIONS);
+        return res.status(200).json({ success: true, count: items.length, posts: await withCommentCounts(items), ...pagination });
+    } catch (error) { return next(error); }
 };
-const getPostBySlug = async (req, res) => {
+
+const getPostBySlug = async (req, res, next) => {
     try {
-        const { slug } = req.params;
-        const post = await Post.findOne({ slug }).populate("author", "username profileDetail.profilePic");
+        const slug = req.params.slug.normalize("NFKC").toLowerCase();
+        const post = await Post.findOne({ slug, status: "published" }).populate("author", "username profileDetail.profilePic");
         if (!post) {
-            return res.status(404).json({ message: "Post not found" });
+            return next(new AppError(404, "Post not found"));
         }
         res.status(200).json({ post });
     } catch (error) {
-        console.error("Error fetching post by slug:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };  
-const toggleLike = async (req, res) => {
+// Atomic toggles: concurrent clicks cannot add a user twice or lose another
+// user's reaction, because MongoDB applies each change in a single update.
+const toggleReaction = (field, opposite, labels) => async (req, res, next) => {
     try {
         const { postId } = req.params;
         const userId = req.user.id;
 
-        const post = await Post.findById(postId);
+        let removed = true;
+        let post = await Post.findOneAndUpdate(
+            { _id: postId, [field]: userId },
+            { $pull: { [field]: userId } },
+            { returnDocument: "after" }
+        );
         if (!post) {
-            return res.status(404).json({ message: "Post not found" });
+            removed = false;
+            post = await Post.findByIdAndUpdate(
+                postId,
+                { $addToSet: { [field]: userId }, $pull: { [opposite]: userId } },
+                { returnDocument: "after" }
+            );
+        }
+        if (!post) {
+            return next(new AppError(404, "Post not found"));
         }
 
-       const isliked = post.likes.includes(userId);
-       if (isliked) {
-        // If already liked, remove the like
-        post.likes.pull(userId);
-       } 
-         else { 
-            post.likes.push(userId);
-            post.dislikes.pull(userId);
-         }
-        await post.save();
-        res.status(200).json({ 
-            message: isliked ? "Like removed" : "Post liked",
+        // The like request only names the post, so the recipient is its author.
+        const likeEvent = { recipient: post.author, actor: userId, type: NOTIFICATION_TYPE.LIKE, post: post._id };
+        if (field === "likes" && !removed) {
+            await notify(likeEvent);                 // liked
+        } else if (field === "likes" || !removed) {
+            await removeNotification(likeEvent);     // unliked, or switched to dislike
+        }
+
+        res.status(200).json({
+            message: removed ? labels.removed : labels.added,
             likesCount: post.likes.length,
             dislikesCount: post.dislikes.length
         });
     } catch (error) {
-        console.error("Error toggling like:", error);
-        res.status(500).json({ message: "Internal server error" });
+        return next(error);
     }
 };
-const toggleDislike = async (req, res) => {
-    try {
-        const { postId } = req.params;
-        const userId = req.user.id;
 
-        const post = await Post.findById(postId);
-        if (!post) {
-            return res.status(404).json({ message: "Post not found" });
-        }
+const toggleLike = toggleReaction("likes", "dislikes", { added: "Post liked", removed: "Like removed" });
+const toggleDislike = toggleReaction("dislikes", "likes", { added: "Post disliked", removed: "Dislike removed" });
 
-       const isDisliked = post.dislikes.includes(userId);
-       if (isDisliked) {
-        // If already disliked, remove the dislike
-        post.dislikes.pull(userId);
-       }
-            else {  
-            post.dislikes.push(userId);
-            post.likes.pull(userId);
-         }
-        await post.save();
-        res.status(200).json({ 
-            message: isDisliked ? "Dislike removed" : "Post disliked",
-            dislikesCount: post.dislikes.length
-        });
-    } catch (error) {
-        console.error("Error toggling dislike:", error);
-        res.status(500).json({ message: "Internal server error" });
-    }
-}  ;
-const incrementShare = async (req, res) => {
+const incrementShare = async (req, res, next) => {
     try {
         const { postId } = req.params;
         const post = await Post.findByIdAndUpdate(
             postId, 
             { $inc: { shareCount: 1 } }, // Increases count by 1
-            { new: true }
+            { returnDocument: "after" }
         );
+        if (!post) return next(new AppError(404, "Post not found"));
         res.status(200).json({ success: true, shares: post.shareCount });
     } catch (error) {
-        res.status(500).json({ message: error.message });
+        return next(error);
     }
 };
 
-const searchPosts = async (req, res) => {
+const searchPosts = async (req, res, next) => {
   try {
     const { q } = req.query;
 
-    if (!q) return res.status(400).json({ message: "Search query is required" });
+    if (!q) return next(new AppError(400, "Search query is required"));
 
-    // 'i' makes it case-insensitive
-    // This will match "cod" inside "coding", "Coder", "encoding", etc.
-    const searchRegex = new RegExp(q, 'i');
+    // Plain-text, case-insensitive substring search: "cod" matches "coding".
+    // Special characters are escaped, so user input can never run as a
+    // (potentially very slow) regular expression.
+    const escaped = q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const searchRegex = new RegExp(escaped, 'i');
 
-    const posts = await Post.find({
+    const { items: posts, pagination } = await findPage(Post, {
       status: 'published',
       $or: [
         { title: { $regex: searchRegex } },
         { content: { $regex: searchRegex } },
         { category: { $regex: searchRegex } }
       ]
-    })
-    .populate('author', 'username profileImage')
-    .sort({ createdAt: -1 }); // Sort by newest first
+    }, req.query, LIST_OPTIONS);
 
     res.status(200).json({
       count: posts.length,
-      results: posts
+      results: await withCommentCounts(posts),
+      ...pagination
     });
   } catch (error) {
-    res.status(500).json({ message: "Search failed", error: error.message });
-  }
+        return next(error);
+    }
 };
-const checkNewPosts = async (req, res) => {
+const checkNewPosts = async (req, res, next) => {
     try {
         const { latestid } = req.query;
 
         if (!latestid) {
-           return res.status(400).json({
-            message: "Missing latestid query parameter",
-            error: "Please provide the latest post ID, for example: /api/posts/checkNewPosts?latestid=<postId>"
-           });
+           return next(new AppError(400, "Missing latestid query parameter"));
         }
 
         if (!mongoose.Types.ObjectId.isValid(latestid)) {
-            return res.status(400).json({
-                message: "Invalid latestid",
-                error: "The latestid value must be a valid MongoDB ObjectId."
-            });
+            return next(new AppError(400, "Invalid latestid"));
         }
 
         // Count only published posts that are newer than the provided post ID.
@@ -310,11 +261,7 @@ const checkNewPosts = async (req, res) => {
             hasUpdates: newCount > 0
         });
     } catch (error) {
-        console.error("Error checking for new posts:", error);
-        res.status(500).json({
-            message: "Failed to check for new posts",
-            error: "Something went wrong while comparing your latest post ID with published posts."
-        });
+        return next(error);
     }
 };
 export { createPost, updatePost, deletePost, getAllPosts, getPostsByAuthor, toggleLike, incrementShare ,

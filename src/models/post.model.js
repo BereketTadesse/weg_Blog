@@ -1,4 +1,6 @@
+import { POST_CATEGORIES, POST_STATUSES, SLUG_MAX_LENGTH } from "../utils/validationRules.js";
 import mongoose from "mongoose";
+import crypto from "node:crypto";
 
 const postSchema = new mongoose.Schema({
     title: {
@@ -11,7 +13,8 @@ const postSchema = new mongoose.Schema({
         type: String,
         required: true,
         unique: true,
-        lowercase: true
+        lowercase: true,
+        maxlength: SLUG_MAX_LENGTH
     },
     content: {
         type: String,
@@ -28,7 +31,7 @@ const postSchema = new mongoose.Schema({
     },
     category: {
         type: String,
-        enum: ["Technology", "Lifestyle", "Business", "Coding", "Other"],
+        enum: POST_CATEGORIES,
         default: "Other"
     },
     // We store User IDs in these arrays to track WHO liked/disliked
@@ -46,7 +49,7 @@ const postSchema = new mongoose.Schema({
     ],
     status: {
         type: String,
-        enum: ["draft", "published"],
+        enum: POST_STATUSES,
         default: "draft"
     },
     views: {
@@ -74,17 +77,49 @@ postSchema.index({
     content : "text",
     category : "text"
 });
-postSchema.pre('validate', function(next) {
-    if (this.title) {
-        this.slug = this.title
-            .toLowerCase()
-            .trim()
-            .replace(/[^\w\s-]/g, '')     // Remove special characters
-            .replace(/[\s_-]+/g, '-')     // Replace spaces/underscores with dashes
-            .replace(/^-+|-+$/g, '');     // Remove leading/trailing dashes
-    }
-    
+postSchema.index({ status: 1, _id: -1 });
+postSchema.index({ author: 1, status: 1, _id: -1 });
+
+/**
+ * 1. SLUG GENERATION
+ * Unicode-aware: "ሰላም ዓለም" -> "ሰላም-ዓለም", "Café au lait!" -> "café-au-lait".
+ * The slug is created once, when the post is first saved. Later title edits
+ * keep it, so shared links never break. Duplicate titles get a random suffix.
+ */
+export function slugify(text) {
+    return String(text ?? "")
+        .normalize("NFKC")
+        .toLowerCase()
+        .replace(/['\u2019]/g, "")              // "don't" -> "dont"
+        .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")   // any other run of non-letters/digits -> "-"
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 100)
+        .replace(/-+$/, "") || "post";        // e.g. an emoji-only title
+}
+
+export const randomSlugSuffix = () => crypto.randomBytes(3).toString("hex");
+
+postSchema.pre("validate", async function () {
+    if (!this.isNew || this.slug || !this.title) return;
+    const base = slugify(this.title);
+    const taken = await this.constructor.exists({ slug: base });
+    this.slug = taken ? `${base}-${randomSlugSuffix()}` : base;
 });
+
+/**
+ * Saves a new post, retrying with a fresh slug suffix if another request
+ * claimed the same slug between the check above and the insert.
+ */
+postSchema.methods.saveWithUniqueSlug = async function (attempts = 3) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await this.save();
+        } catch (error) {
+            if (error?.code !== 11000 || !error.keyPattern?.slug || attempt >= attempts) throw error;
+            this.slug = `${slugify(this.title)}-${randomSlugSuffix()}`;
+        }
+    }
+};
 
 /**
  * 2. VIRTUAL FOR COMMENTS

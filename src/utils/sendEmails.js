@@ -1,24 +1,24 @@
 // utils/sendEmail.js
 import { BrevoClient } from "@getbrevo/brevo";
-import dotenv from "dotenv";
+import { AppError } from "../middleware/errorHandler.js";
 
-// Ensure dotenv reads from project root even if this file is in /utils
-dotenv.config({ path: "./src/.env" });
-
-
-const apiKey = process.env.BREVO_API_KEY?.trim();
-const senderEmail = process.env.BREVO_SENDER_EMAIL?.trim();
-
-if (!apiKey) throw new Error("Missing BREVO_API_KEY in .env");
-if (!senderEmail) throw new Error("Missing BREVO_SENDER_EMAIL in .env");
-
-const client = new BrevoClient({ apiKey });
+// Configuration is loaded once by src/config/env.js. The client is created on
+// first use, so importing this module never depends on load order.
+let client;
+const getClient = () => {
+  const apiKey = process.env.BREVO_API_KEY?.trim();
+  if (!apiKey) throw new Error("Missing BREVO_API_KEY");
+  client ??= new BrevoClient({ apiKey });
+  return client;
+};
 
 const sendEmail = async ({ email, subject, html, text }) => {
   try {
     if (!email) throw new Error("Missing recipient email");
     if (!subject) throw new Error("Missing subject");
     if (!html && !text) throw new Error("Missing email content (html or text)");
+    const senderEmail = process.env.BREVO_SENDER_EMAIL?.trim();
+    if (!senderEmail) throw new Error("Missing BREVO_SENDER_EMAIL");
 
     const payload = {
       subject,
@@ -28,7 +28,7 @@ const sendEmail = async ({ email, subject, html, text }) => {
       ...(text ? { textContent: text } : {}),
     };
 
-    const res = await client.transactionalEmails.sendTransacEmail(payload);
+    const res = await getClient().transactionalEmails.sendTransacEmail(payload);
     console.log("✅ Email sent via Brevo. Response:", res);
     return res;
   } catch (error) {
@@ -40,7 +40,7 @@ const sendEmail = async ({ email, subject, html, text }) => {
 
     console.error("--- BREVO API ERROR ---");
     console.error("Message:", errorMessage);
-    throw new Error(`Email failed: ${errorMessage}`);
+    throw new AppError(503, "Email service temporarily unavailable. Please try again.");
   }
 };
 

@@ -1,39 +1,31 @@
-import dotenv from "dotenv";
-import express from "express";
-import cookieParser from "cookie-parser";
-import connectDB from "./src/config/DB.js";
-import cors from "cors";
-
-import userRoutes from "./src/routes/user.route.js";
-import postRoutes from "./src/routes/post.route.js";
-import commentRoutes from "./src/routes/comment.route.js";
-dotenv.config({ path: "./src/.env" });
-
-const app = express();
-
-app.use(express.json());
-app.use(cookieParser());
-
-const allowedOrigins = ["http://localhost:8080", "http://127.0.0.1:8080", "https://weg-blog-nine.vercel.app"];
-app.use(
-  cors({
-    credentials: true,
-    origin: allowedOrigins,
-  })
-);
-
-app.use("/api/users", userRoutes);
-app.use("/api/posts", postRoutes);
-app.use("/api/comments", commentRoutes);
+import { assertRequiredEnv } from "./src/config/env.js"; // must stay the first import
+import connectDB, { disconnectDB } from "./src/config/DB.js";
+import app from "./src/app.js";
+import { closeAllStreams } from "./src/services/notification.stream.js";
 
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
+    assertRequiredEnv();
     await connectDB();
-    app.listen(PORT, () => {
+    const server = app.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);
     });
+
+    // Graceful shutdown: hosts send SIGTERM before stopping the app (Ctrl+C sends SIGINT).
+    // Open SSE streams never finish on their own, so end them first; then stop
+    // accepting requests, let current ones finish, and close the database.
+    const shutdown = (signal) => {
+      console.log(`${signal} received: closing ${closeAllStreams()} live stream(s) and shutting down`);
+      server.close(async () => {
+        await disconnectDB();
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(1), 10_000).unref(); // never hang forever
+    };
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
   } catch (error) {
     console.error("Failed to start server:", error.message);
     process.exit(1);

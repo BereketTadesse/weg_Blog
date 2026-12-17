@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Weg Blog · live notifications demo</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+    h1 { font-size: 1.3rem; } h2 { font-size: 1rem; margin-top: 1.6rem; }
+    form, .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+    input { padding: .4rem .5rem; } button { padding: .4rem .8rem; cursor: pointer; }
+    #bell { font-size: 1.6rem; } #status { font-weight: 600; }
+    .on { color: #0a7d32; } .off { color: #b3261e; }
+    #log { background: #111; color: #d7ffd9; padding: .8rem; height: 300px; overflow: auto; font: 13px/1.4 ui-monospace, monospace; white-space: pre-wrap; border-radius: 6px; }
+    .hint { color: #666; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>🔔 Live notifications demo (SSE)</h1>
+  <p class="hint">Log in here as the person who should <em>receive</em> notifications. Then, in a different browser
+    or a private window (cookies are per browser), log in as someone else in <a href="/api/docs">Swagger</a> and follow,
+    like or comment. Events appear below instantly.</p>
+
+  <h2>1. Log in</h2>
+  <form id="login">
+    <input id="email" type="email" placeholder="email" required />
+    <input id="password" type="password" placeholder="password" required />
+    <button>Log in</button> <span id="who" class="hint"></span>
+  </form>
+
+  <h2>2. Connect to the stream</h2>
+  <div class="row">
+    <button id="connect">Connect</button><button id="disconnect">Disconnect</button>
+    <span id="bell">🔔 –</span> <span id="status" class="off">disconnected</span>
+    <button id="readAll">Mark all as read</button>
+  </div>
+
+  <h2>3. Watch the events</h2>
+  <div id="log"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let source = null;
+
+    function log(line) {
+      const time = new Date().toLocaleTimeString();
+      $("log").textContent += `[${time}] ${line}\n`; // textContent: never injects HTML
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+    const setBell = (count) => { $("bell").textContent = `🔔 ${count}`; };
+    const setStatus = (text, on) => { $("status").textContent = text; $("status").className = on ? "on" : "off"; };
+    const describe = (n) => {
+      const who = n.actor?.username ?? "someone";
+      return { follow: `${who} followed you`, like: `${who} liked your post`,
+               comment: `${who} commented on your post`, reply: `${who} replied to your comment` }[n.type] ?? n.type;
+    };
+
+    $("login").onsubmit = async (e) => {
+      e.preventDefault();
+      const res = await fetch("/api/users/login", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: $("email").value, password: $("password").value }),
+      });
+      const body = await res.json();
+      $("who").textContent = res.ok ? "✅ logged in" : `❌ ${body.message}`;
+      log(res.ok ? "logged in (the browser now holds the login cookie)" : `login failed: ${body.message}`);
+    };
+
+    $("connect").onclick = () => {
+      source?.close();
+      log("opening EventSource('/api/notifications/stream') …");
+      // ONE request that stays open. The browser reconnects by itself if it drops.
+      source = new EventSource("/api/notifications/stream", { withCredentials: true });
+
+      source.onopen = () => { setStatus("connected (live)", true); log("connected: the server can now push to this tab"); };
+      source.onerror = () => {
+        setStatus(source.readyState === EventSource.CLOSED ? "closed (log in first?)" : "reconnecting …", false);
+        log(source.readyState === EventSource.CLOSED ? "stream closed by the server (401? log in, then Connect)" : "connection lost, browser is retrying …");
+      };
+      source.addEventListener("unread-count", (e) => {
+        const { count } = JSON.parse(e.data);
+        setBell(count);
+        log(`event: unread-count  → bell = ${count}`);
+      });
+      source.addEventListener("notification", (e) => {
+        const { notification, unreadCount } = JSON.parse(e.data);
+        setBell(unreadCount);
+        log(`event: notification  → "${describe(notification)}"  (bell = ${unreadCount})`);
+      });
+    };
+
+    $("disconnect").onclick = () => { source?.close(); source = null; setStatus("disconnected", false); log("disconnected (server removes this tab from its list)"); };
+
+    $("readAll").onclick = async () => {
+      const res = await fetch("/api/notifications/read-all", { method: "PATCH", credentials: "include" });
+      log(`PATCH read-all → ${res.status} (watch: the stream pushes the new count)`);
+    };
+  </script>
+</body>
+</html>

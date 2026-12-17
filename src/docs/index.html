@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Weg Blog API documentation</title>
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
+  </head>
+  <body>
+    <div id="swagger-ui">Loading API documentation… If loading fails, check your internet connection to unpkg.com. <a href="/api/docs/openapi.json">Download the OpenAPI specification</a>.</div>
+    <script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-bundle.js" crossorigin="anonymous"></script>
+    <script>
+      if (window.SwaggerUIBundle) {
+        window.ui = SwaggerUIBundle({
+          url: "/api/docs/openapi.json",
+          dom_id: "#swagger-ui",
+          deepLinking: true,
+          withCredentials: true,
+          validatorUrl: null,
+          displayRequestDuration: true,
+          docExpansion: "list",
+        });
+      }
+    </script>
+  </body>
+</html>
